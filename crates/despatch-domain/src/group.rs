@@ -62,6 +62,10 @@ pub enum Section {
 
 /// A category inside a group, such as `Grafana` or `Databases`. Launchers only ever live in a
 /// subgroup, so a group is purely a folder of categories.
+///
+/// One subgroup per group may have an empty name: it holds the servers that belong to no category.
+/// It is never offered as a category — its servers appear only under "All" — and it is created the
+/// first time a server is saved without one.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Subgroup {
     pub id: SubgroupId,
@@ -87,20 +91,41 @@ impl Subgroup {
             name: name.trim().to_owned(),
             items: Vec::new(),
         };
-        subgroup.validate(Section::Servers, true)?;
-        Ok(subgroup)
-    }
-
-    /// Validates the subgroup, checking its launchers against `section` unless `names_only`.
-    fn validate(&self, section: Section, names_only: bool) -> Result<(), ValidationError> {
-        validate_trimmed_text(&self.name).map_err(|violation| {
+        // A category is named: the one subgroup without a name is made by `uncategorized`.
+        validate_trimmed_text(&subgroup.name).map_err(|violation| {
             ValidationError::InvalidSubgroupName {
-                subgroup_id: self.id,
+                subgroup_id: id,
                 violation,
             }
         })?;
-        if names_only {
-            return Ok(());
+        Ok(subgroup)
+    }
+
+    /// The subgroup holding a group's servers that belong to no category.
+    #[must_use]
+    pub fn uncategorized() -> Self {
+        Self {
+            id: SubgroupId::new(),
+            name: String::new(),
+            items: Vec::new(),
+        }
+    }
+
+    /// Whether this holds the servers that belong to no category, rather than being a category.
+    #[must_use]
+    pub fn is_uncategorized(&self) -> bool {
+        self.name.is_empty()
+    }
+
+    /// Validates the subgroup and checks its launchers against `section`.
+    fn validate(&self, section: Section) -> Result<(), ValidationError> {
+        if !self.is_uncategorized() {
+            validate_trimmed_text(&self.name).map_err(|violation| {
+                ValidationError::InvalidSubgroupName {
+                    subgroup_id: self.id,
+                    violation,
+                }
+            })?;
         }
 
         let mut names = HashSet::new();
@@ -228,7 +253,7 @@ impl Group {
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         for subgroup in &self.subgroups {
-            subgroup.validate(self.section, false)?;
+            subgroup.validate(self.section)?;
             if !ids.insert(subgroup.id) {
                 return Err(ValidationError::DuplicateSubgroupId(subgroup.id));
             }
@@ -271,6 +296,33 @@ impl Group {
         self.subgroups
             .iter_mut()
             .find(|subgroup| subgroup.id == subgroup_id)
+    }
+
+    /// The group's categories, in config order: every subgroup but the uncategorized one.
+    pub fn categories(&self) -> impl Iterator<Item = &Subgroup> {
+        self.subgroups
+            .iter()
+            .filter(|subgroup| !subgroup.is_uncategorized())
+    }
+
+    /// The subgroup holding the servers that belong to no category, if the group has one yet.
+    #[must_use]
+    pub fn uncategorized(&self) -> Option<&Subgroup> {
+        self.subgroups
+            .iter()
+            .find(|subgroup| subgroup.is_uncategorized())
+    }
+
+    /// The uncategorized subgroup's identifier, creating the subgroup first if the group has none.
+    /// It goes in front, so the group's own servers lead its "All" list.
+    pub fn uncategorized_id_or_insert(&mut self) -> SubgroupId {
+        if let Some(subgroup) = self.uncategorized() {
+            return subgroup.id;
+        }
+        let subgroup = Subgroup::uncategorized();
+        let id = subgroup.id;
+        self.subgroups.insert(0, subgroup);
+        id
     }
 
     /// Every launcher the group holds, across all of its subgroups.

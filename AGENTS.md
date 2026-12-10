@@ -21,7 +21,7 @@ The finished app must:
    Despatch is SSH only: there are no agent or custom-command launchers in the interface.
 5. Let users create, rename, and delete server groups, such as `Production` or `Staging`.
 6. Let users split a group into subgroups (categories) such as `Web`, `Workers`, or
-   `Bastions`. Launchers always live in a subgroup, never directly in a group.
+   `Bastions`. A server may also belong to no category: it is listed under the group's "All".
 7. A selected **group** fills the pane: a segmented control offers **All** and each of its
    categories, and the pane lists the launchers of the chosen segment as rows. Selecting a group is
    choosing a destination, not a toggle — selecting it again keeps it open.
@@ -394,7 +394,10 @@ Domain rules:
 - Subgroup names are trimmed, non-empty, and unique case-insensitively within a group. Two groups
   may each hold a subgroup of the same name.
 - Launcher names are trimmed, non-empty, and unique case-insensitively within a subgroup.
-- A group holds no launchers of its own; every launcher belongs to exactly one subgroup.
+- Every launcher belongs to exactly one subgroup. A group's servers without a category live in its
+  one unnamed subgroup (`"name": ""`, `Subgroup::is_uncategorized`), which leads the group, is
+  made the first time such a server is saved, and is never a category: no segment, no tag, no
+  rename or delete. `Group::categories` lists the rest. Categories still need a name.
 - Server groups accept SSH launchers. Agent groups accept built-in and custom CLI launchers.
 - SSH ports are in `1..=65535`; the default is 22.
 - SSH hosts and usernames are stored as structured values, never concatenated raw into a command.
@@ -412,6 +415,10 @@ The shared config is pretty-printed JSON with `snake_case` fields and an explici
 `schema_version`. The current version is **2**; version 1 (which hung launchers directly off a
 group) is migrated on load into one subgroup named `General` per group, after a `.v1.bak` copy of
 the original file is kept beside it. Keep the format reviewable in Git and stable across machines.
+
+`health_check` is optional on an SSH launcher. Left out, the server is pinged; otherwise it is
+`{"type": "tcp", "port": 8080}` or `{"type": "off"}`. The default is never written, so it needs no
+schema bump, and servers from older configs are pinged without the file changing.
 
 `color` is optional on a group and on each launcher, and never appears on a subgroup. It is a
 `#rrggbb` string, omitted entirely when no color is set, so an uncolored config is byte-for-byte
@@ -777,8 +784,9 @@ meaning from strings.
 - **Category pills**, for a group: **All**, each category in config order, and `+` to add one.
   Each pill is a separate capsule as wide as its name, outlined in a quiet gray; the selected one
   is outlined in the accent over a faint wash of it, with its label in the accent. Categories that
-  do not fit go into a "More" pop-up at the end, so a pill never wraps or shortens a name. A group with no category shows an empty state
-  asking for one, because a launcher always lives in a category.
+  do not fit go into a "More" pop-up at the end, so a pill never wraps or shortens a name. The control is drawn even for a group with no
+  category, whose servers are all under "All". Adding a server from "All" saves it with no
+  category; from a segment, into that category.
 - **Rows**: a 30 pt icon tile (the launcher's symbol or provider mark, tinted with its label color),
   the name, the destination or command, and at the right a quiet tag: the category in "All", the
   group and category in search results, how long ago in "Recently used". Hover or selection swaps
@@ -795,10 +803,11 @@ meaning from strings.
   press — select, launch, drag — and a `button` settles that press itself: it captures it, then
   publishes on release, and only if the release lands back inside its bounds.
 - A launcher moves between categories by dragging its row onto a segment, or by choosing another
-  category in the launcher editor. Past a small threshold the row lifts and follows the pointer as
+  category — or "No category" — in the launcher editor. Past a small threshold the row lifts and follows the pointer as
   a floating copy; below it the gesture is an ordinary click. While a row is carried, every category
-  segment except the one it lives in (and never "All") offers itself as a target, the one under the
-  pointer is filled, and the row's hover actions stand down. Releasing anywhere else, the pointer
+  segment except the one it lives in offers itself as a target — and so does "All" for a launcher
+  in a category, which a drop there takes out of it (as does "Remove from Category" in its context
+  menu) — the one under the pointer is filled, and the row's hover actions stand down. Releasing anywhere else, the pointer
   leaving the panel, the panel losing focus, or Escape abandons the gesture. A dropped launcher
   lands at the end of the category; a list showing one category follows it there.
 - The row reports its own press, so the launcher being carried is the one under the pointer by
@@ -832,11 +841,24 @@ meaning from strings.
   never blocks saving — a server that is switched off today is still worth writing down. Its
   verdict is stamped with the destination it ran against, so editing the host or port drops a stale
   result instead of showing it against the new address.
+- Under "Additional settings", every server has a **health check**, on by default and switched
+  off per server. A blank port
+  pings the host (one ICMP echo over an unprivileged datagram socket); a port opens a TCP
+  connection and closes it, writing nothing, exactly like the reachability check. Every opening of
+  the panel checks each server that asks, unless its verdict is under three minutes old; a failed
+  attempt is retried after 5 s, three attempts in all, before the row says "Offline". The row
+  shows "Online", "Offline", or "Checking…" with a symbol beside the hover actions, never color
+  alone. Verdicts live in `health::HealthBook` for the run and are never saved. Attempts wait and
+  probe on threads of their own, never on the executor.
 - There is no agent or custom-command editor. A launcher that is not SSH (from an older config) is
   never shown, so it is never edited.
 - Labels are above fields; placeholder text is never the only label.
 - Validate inline before Save and preserve entered data when validation fails.
 - Destructive confirmation names the exact group or launcher and explains the impact.
+- Deleting a category that holds servers asks, with a checkbox unticked by default, whether to keep
+  them: kept, they move under "All" (the group's uncategorized servers) in the same save;
+  unticked, they are deleted with it. A kept server whose name is already taken under "All"
+  stops the whole delete with an error that names it.
 
 ### Accessibility and appearance
 
@@ -1089,7 +1111,8 @@ launches through that terminal instead of the user's (Terminal.app needs no Auto
 
 The scenes are `all`, `category`, `add-server`, `add-server-all`, `add-server-advanced`,
 `reachability`, `recent`, `settings`, `search`, `rename-group`,
-`rename-category`, `delete`, `drag`, `hover`, and `pinned`. The `drag` scene shows what a held row
+`rename-category`, `delete`, `delete-category`, `drag`, `hover`, `pinned`, and `health` (the first group's checked
+servers answered as online, offline, and still checking). The `drag` scene shows what a held row
 does to the segments — the drop targets offering themselves, the one under the pointer filled — but
 not the floating row itself, which is drawn from real pointer events that a scene cannot produce.
 Its behaviour is covered by the `drag_layer` tests instead, which drive a headless interface with

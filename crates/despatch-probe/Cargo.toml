@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 despatch-application = { path = "../despatch-application" }
+# An unprivileged ICMP datagram socket, for the ping a health check sends.
+rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 despatch-domain = { path = "../despatch-domain" }

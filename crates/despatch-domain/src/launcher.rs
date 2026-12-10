@@ -54,6 +54,33 @@ impl Default for SshPort {
     }
 }
 
+/// How a server's health is checked each time the panel opens.
+///
+/// A check only asks whether the machine answers. It never authenticates and never writes a byte
+/// to a TCP connection, so it cannot land in an auth log or lock an account.
+///
+/// Every server is pinged unless it says otherwise, so the default is left out of the config file
+/// and a config written before health checks existed is checked without being rewritten.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HealthCheck {
+    /// One ICMP echo request: a ping.
+    #[default]
+    Icmp,
+    /// A TCP connection to this port, closed as soon as it opens.
+    Tcp { port: SshPort },
+    /// Never checked.
+    Off,
+}
+
+impl HealthCheck {
+    /// Whether this is the default, which the config file leaves out.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProvider {
@@ -98,6 +125,9 @@ pub struct SshLauncher {
     pub color: Option<LabelColor>,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Checked whenever the panel opens, unless it is [`HealthCheck::Off`].
+    #[serde(default, skip_serializing_if = "HealthCheck::is_default")]
+    pub health_check: HealthCheck,
 }
 
 impl SshLauncher {
@@ -119,6 +149,7 @@ impl SshLauncher {
             identity_file: None,
             color: None,
             extra_args: Vec::new(),
+            health_check: HealthCheck::Icmp,
         };
         launcher.validate()?;
         Ok(launcher)

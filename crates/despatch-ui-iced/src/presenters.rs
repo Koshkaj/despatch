@@ -52,6 +52,9 @@ pub struct ListRow {
     /// The quiet tag at the right edge: where the launcher lives when the list mixes categories,
     /// or when it was last opened in "Recently used". Nothing when the list is one category.
     pub trailing: Option<String>,
+    /// What the server's last health check found, when it asks for one. Filled in by the shell,
+    /// which is where health is known.
+    pub health: Option<crate::health::Badge>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,8 +112,7 @@ pub fn segments(state: &AppState, group_id: GroupId) -> Vec<Segment> {
         .find(|group| group.id == group_id)
         .map(|group| {
             group
-                .subgroups
-                .iter()
+                .categories()
                 .map(|subgroup| Segment {
                     id: subgroup.id,
                     name: subgroup.name.clone(),
@@ -176,7 +178,10 @@ fn group_rows(state: &AppState, group_id: GroupId, segment: Option<SubgroupId>) 
             subgroup.items.iter().map(move |launcher| ListRow {
                 tile: tile(launcher, group.color),
                 source: subgroup.id,
-                trailing: segment.is_none().then(|| subgroup.name.clone()),
+                // A server with no category has no category to name.
+                trailing: (segment.is_none() && !subgroup.is_uncategorized())
+                    .then(|| subgroup.name.clone()),
+                health: None,
             })
         })
         .collect()
@@ -201,6 +206,7 @@ fn search_rows(state: &AppState) -> Vec<ListRow> {
             tile: tile(launcher, group.color),
             source: subgroup.id,
             trailing: Some(breadcrumb(group, subgroup)),
+            health: None,
         })
         .collect()
 }
@@ -216,12 +222,18 @@ fn located_row(state: &AppState, launcher_id: LauncherId) -> Option<ListRow> {
         tile: tile(launcher, group.color),
         source: subgroup.id,
         trailing: Some(breadcrumb(group, subgroup)),
+        health: None,
     })
 }
 
-/// "Production › Web": the group and category a server lives in.
+/// "Production › Web": the group and category a server lives in, or the group alone when it has
+/// no category.
 fn breadcrumb(group: &despatch_domain::Group, subgroup: &despatch_domain::Subgroup) -> String {
-    format!("{} › {}", group.name, subgroup.name)
+    if subgroup.is_uncategorized() {
+        group.name.clone()
+    } else {
+        format!("{} › {}", group.name, subgroup.name)
+    }
 }
 
 /// The heading of the list pane: its title on the left and what it holds on the right.

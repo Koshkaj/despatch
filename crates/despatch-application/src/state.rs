@@ -16,15 +16,36 @@ pub enum ConfigStatus {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Dialog {
-    AddGroup { section: Section },
-    EditGroup { group_id: GroupId },
-    DeleteGroup { group_id: GroupId },
-    AddSubgroup { group_id: GroupId },
-    EditSubgroup { subgroup_id: SubgroupId },
-    DeleteSubgroup { subgroup_id: SubgroupId },
-    AddLauncher { subgroup_id: SubgroupId },
-    EditLauncher { launcher_id: LauncherId },
-    DeleteLauncher { launcher_id: LauncherId },
+    AddGroup {
+        section: Section,
+    },
+    EditGroup {
+        group_id: GroupId,
+    },
+    DeleteGroup {
+        group_id: GroupId,
+    },
+    AddSubgroup {
+        group_id: GroupId,
+    },
+    EditSubgroup {
+        subgroup_id: SubgroupId,
+    },
+    /// Deleting a category. `keep_launchers` keeps its launchers in the group, under "All";
+    /// otherwise they are deleted with it.
+    DeleteSubgroup {
+        subgroup_id: SubgroupId,
+        keep_launchers: bool,
+    },
+    AddLauncher {
+        group_id: GroupId,
+    },
+    EditLauncher {
+        launcher_id: LauncherId,
+    },
+    DeleteLauncher {
+        launcher_id: LauncherId,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

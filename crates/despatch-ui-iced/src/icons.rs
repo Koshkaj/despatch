@@ -28,6 +28,7 @@ pub enum Symbol {
     Pinned,
     Error,
     Success,
+    Unhealthy,
     Clear,
     Expand,
     Collapse,
@@ -53,6 +54,9 @@ impl Symbol {
             Self::Pinned => "pin.fill",
             Self::Error => "exclamationmark.triangle.fill",
             Self::Success => "checkmark.circle.fill",
+            // A plain "x" rather than the clear button's "xmark", so the two never pass for each
+            // other.
+            Self::Unhealthy => "x.circle.fill",
             Self::Clear => "xmark.circle.fill",
             Self::Expand => "chevron.down",
             Self::Collapse => "chevron.up",
@@ -78,13 +82,14 @@ impl Symbol {
             Self::Pinned => "pinned open",
             Self::Error => "error",
             Self::Success => "success",
+            Self::Unhealthy => "offline",
             Self::Clear => "clear",
             Self::Expand => "show additional settings",
             Self::Collapse => "hide additional settings",
         }
     }
 
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Category,
         Self::Group,
         Self::Server,
@@ -101,6 +106,7 @@ impl Symbol {
         Self::Pinned,
         Self::Error,
         Self::Success,
+        Self::Unhealthy,
         Self::Clear,
         Self::Expand,
         Self::Collapse,
@@ -123,6 +129,8 @@ pub enum Tint {
     Accent,
     /// The destructive color.
     Danger,
+    /// The color of something that checked out, such as a healthy server.
+    Success,
     /// A user-chosen label color, as `[red, green, blue]`.
     ///
     /// These are not known when the set is loaded, so they are rendered the first time a group or
@@ -132,13 +140,14 @@ pub enum Tint {
 
 impl Tint {
     /// The tints every symbol is pre-rendered in, because the interface always needs them.
-    const ROLES: [Self; 6] = [
+    const ROLES: [Self; 7] = [
         Self::OnColor,
         Self::OnAccent,
         Self::Label,
         Self::Secondary,
         Self::Accent,
         Self::Danger,
+        Self::Success,
     ];
 
     fn color(self, theme: &Theme) -> Color {
@@ -149,6 +158,7 @@ impl Tint {
             Self::Secondary => theme::label_secondary(theme),
             Self::Accent => theme::accent(theme),
             Self::Danger => theme.palette().danger,
+            Self::Success => theme.palette().success,
             Self::Custom([red, green, blue]) => Color::from_rgb8(red, green, blue),
         }
     }
@@ -302,7 +312,7 @@ mod tests {
 
     #[test]
     fn every_tint_role_is_covered_by_the_generated_set() {
-        assert_eq!(Tint::ROLES.len(), 6);
+        assert_eq!(Tint::ROLES.len(), 7);
     }
 
     #[test]

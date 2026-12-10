@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use despatch_application::{
     Application, ApplicationError, CommandLaunchRequest, ConfigDocument, ConfigFingerprint,
     ConfigRepository, ConfigStatus, ExternalChange, FileRevealer, HostProbe, LaunchRequest,
-    LocalPreferences, PortError, PortErrorKind, Reachability, ReachabilityRequest, RecentLaunch,
-    RecentLaunches, RepositorySaveExpectation, TerminalLauncher,
+    LocalPreferences, PingRequest, PortError, PortErrorKind, Reachability, ReachabilityRequest,
+    RecentLaunch, RecentLaunches, RepositorySaveExpectation, TerminalLauncher,
 };
 use despatch_domain::{
-    AgentLauncher, AgentProvider, AppConfig, Group, Launcher, Section, SshLauncher, Subgroup,
+    AgentLauncher, AgentProvider, AppConfig, Group, HealthCheck, Launcher, Section, SshLauncher,
+    SshPort, Subgroup,
 };
 
 #[derive(Clone, Debug)]
@@ -219,6 +220,35 @@ struct OfflineProbe;
 impl HostProbe for OfflineProbe {
     fn probe(&self, _: &ReachabilityRequest) -> Result<Reachability, PortError> {
         Ok(Reachability::TimedOut)
+    }
+
+    fn ping(&self, _: &PingRequest) -> Result<Reachability, PortError> {
+        Ok(Reachability::TimedOut)
+    }
+}
+
+/// Answers every check, and writes down which kind of check it was asked for.
+#[derive(Default)]
+struct RecordingProbe {
+    calls: Mutex<Vec<String>>,
+}
+
+impl HostProbe for RecordingProbe {
+    fn probe(&self, request: &ReachabilityRequest) -> Result<Reachability, PortError> {
+        self.calls.lock().expect("probe lock").push(format!(
+            "tcp {}:{}",
+            request.host,
+            request.port.get()
+        ));
+        Ok(Reachability::Open { service: None })
+    }
+
+    fn ping(&self, request: &PingRequest) -> Result<Reachability, PortError> {
+        self.calls
+            .lock()
+            .expect("probe lock")
+            .push(format!("icmp {}", request.host));
+        Ok(Reachability::Open { service: None })
     }
 }
 
@@ -958,4 +988,132 @@ fn the_remembered_terminal_is_applied_at_startup() {
         harness.terminal.chosen_terminal().as_deref(),
         Some("com.mitchellh.ghostty")
     );
+}
+
+#[test]
+fn a_health_check_pings_by_default_and_dials_the_chosen_port_otherwise() {
+    let recording = Arc::new(RecordingProbe::default());
+    let probe: Arc<dyn HostProbe> = Arc::clone(&recording) as Arc<dyn HostProbe>;
+
+    assert!(Application::check_health(&probe, "api.example.com", HealthCheck::Icmp).expect("ran"));
+    assert!(
+        Application::check_health(
+            &probe,
+            "api.example.com",
+            HealthCheck::Tcp {
+                port: SshPort::new(8080).expect("valid port"),
+            },
+        )
+        .expect("ran")
+    );
+
+    assert_eq!(
+        *recording.calls.lock().expect("probe lock"),
+        vec![
+            "icmp api.example.com".to_owned(),
+            "tcp api.example.com:8080".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn a_host_that_does_not_answer_is_unhealthy() {
+    let probe: Arc<dyn HostProbe> = Arc::new(OfflineProbe);
+    assert!(!Application::check_health(&probe, "api.example.com", HealthCheck::Icmp).expect("ran"));
+}
+
+#[test]
+fn a_server_without_a_category_is_saved_once_and_can_be_taken_out_of_one() {
+    let mut harness = harness(AppConfig::default());
+    let production = harness
+        .app
+        .add_group("Production", Section::Servers)
+        .expect("add group");
+    let web = harness
+        .app
+        .add_subgroup(production, "Web")
+        .expect("add category");
+    let saves = harness.repository.save_calls().len();
+
+    let bastion = harness
+        .app
+        .add_uncategorized_launcher(
+            production,
+            Launcher::Ssh(SshLauncher::new("Bastion", "bastion.example.com", "ops").expect("ssh")),
+        )
+        .expect("add without a category");
+    assert_eq!(harness.repository.save_calls().len(), saves + 1);
+
+    let api = harness
+        .app
+        .add_launcher(
+            web,
+            Launcher::Ssh(SshLauncher::new("API", "api.example.com", "deploy").expect("ssh")),
+        )
+        .expect("add to a category");
+    harness
+        .app
+        .uncategorize_launcher(api, web, production)
+        .expect("take out of its category");
+
+    let group = &harness.app.state.config.groups[0];
+    let uncategorized = group.uncategorized().expect("one uncategorized subgroup");
+    let names: Vec<_> = uncategorized.items.iter().map(Launcher::name).collect();
+    assert_eq!(names, ["Bastion", "API"]);
+    assert_eq!(uncategorized.items[0].id(), bastion);
+    assert_eq!(group.categories().count(), 1, "still one category");
+    assert!(group.subgroup(web).expect("web").items.is_empty());
+}
+
+#[test]
+fn a_category_can_be_deleted_while_keeping_its_servers_unless_a_name_clashes() {
+    let mut harness = harness(AppConfig::default());
+    let production = harness
+        .app
+        .add_group("Production", Section::Servers)
+        .expect("add group");
+    let web = harness
+        .app
+        .add_subgroup(production, "Web")
+        .expect("add category");
+    let server =
+        |name: &str| Launcher::Ssh(SshLauncher::new(name, "example.com", "deploy").expect("ssh"));
+    let api = harness.app.add_launcher(web, server("API")).expect("add");
+    harness
+        .app
+        .add_uncategorized_launcher(production, server("Bastion"))
+        .expect("add without a category");
+    let saves = harness.repository.save_calls().len();
+
+    harness
+        .app
+        .delete_subgroup_keeping_launchers(web)
+        .expect("delete, keeping servers");
+    assert_eq!(harness.repository.save_calls().len(), saves + 1, "one save");
+    let group = &harness.app.state.config.groups[0];
+    assert_eq!(group.categories().count(), 0);
+    let kept: Vec<_> = group
+        .uncategorized()
+        .expect("uncategorized")
+        .items
+        .iter()
+        .map(Launcher::name)
+        .collect();
+    assert_eq!(kept, ["Bastion", "API"]);
+    assert!(
+        group.launchers().any(|launcher| launcher.id() == api),
+        "same id"
+    );
+
+    let db = harness
+        .app
+        .add_subgroup(production, "Databases")
+        .expect("add category");
+    harness.app.add_launcher(db, server("API")).expect("add");
+    let before = harness.app.state.config.clone();
+    assert_eq!(
+        harness.app.delete_subgroup_keeping_launchers(db),
+        Err(ApplicationError::UncategorizedNameTaken("API".to_owned()))
+    );
+    assert_eq!(harness.app.state.config, before, "nothing changed");
 }

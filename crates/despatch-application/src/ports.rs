@@ -224,12 +224,23 @@ pub enum Reachability {
     Unresolved,
 }
 
+/// Which host to ping, and for how long to wait for its reply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PingRequest {
+    pub host: String,
+    pub timeout: Duration,
+}
+
 /// Checks that something is listening where a server says it is.
 ///
 /// This is deliberately weaker than a login: it must never send credentials, run `ssh`, or write
 /// anything to the socket, so a check cannot lock an account or land in an auth log as a failure.
 pub trait HostProbe: Send + Sync {
     fn probe(&self, request: &ReachabilityRequest) -> Result<Reachability, PortError>;
+
+    /// Sends one ICMP echo request and waits for the reply. A reply is reported as
+    /// [`Reachability::Open`], silence as [`Reachability::TimedOut`].
+    fn ping(&self, request: &PingRequest) -> Result<Reachability, PortError>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

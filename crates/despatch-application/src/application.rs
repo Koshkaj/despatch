@@ -9,7 +9,7 @@ use despatch_domain::{
 use crate::{
     AppState, ApplicationError, CommandLaunchRequest, ConfigDocument, ConfigRepository,
     ConfigStatus, EphemeralRecentLaunches, FileRevealer, HostProbe, LaunchOutcome, LaunchRequest,
-    LocalPreferences, PortError, PortErrorKind, RawShellLaunchRequest, Reachability,
+    LocalPreferences, PingRequest, PortError, PortErrorKind, RawShellLaunchRequest, Reachability,
     ReachabilityRequest, RecentLaunch, RecentLaunches, RepositorySaveExpectation, SshLaunchRequest,
     TerminalLauncher,
 };
@@ -136,6 +136,35 @@ impl Application {
                 timeout: Self::REACHABILITY_TIMEOUT,
             })
             .map_err(ApplicationError::HostProbe)
+    }
+
+    /// How long one health-check attempt waits for an answer.
+    pub const HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// Asks once whether `host` answers its health check: an echo reply to a ping, or a TCP
+    /// connection accepted on the chosen port. Retrying belongs to the caller, which decides how
+    /// long to wait between attempts.
+    pub fn check_health(
+        probe: &Arc<dyn HostProbe>,
+        host: impl Into<String>,
+        check: despatch_domain::HealthCheck,
+    ) -> Result<bool, ApplicationError> {
+        let host = host.into();
+        let outcome = match check {
+            despatch_domain::HealthCheck::Icmp => probe.ping(&PingRequest {
+                host,
+                timeout: Self::HEALTH_TIMEOUT,
+            }),
+            despatch_domain::HealthCheck::Tcp { port } => probe.probe(&ReachabilityRequest {
+                host,
+                port,
+                timeout: Self::HEALTH_TIMEOUT,
+            }),
+            // A server that asked not to be checked is never contacted, so nothing vouches for it.
+            despatch_domain::HealthCheck::Off => return Ok(false),
+        }
+        .map_err(ApplicationError::HostProbe)?;
+        Ok(matches!(outcome, Reachability::Open { .. }))
     }
 
     pub fn load_startup(&mut self, default_path: &Path) -> Result<(), ApplicationError> {
@@ -396,6 +425,44 @@ impl Application {
         })
     }
 
+    /// Deletes a category but keeps its launchers, which join the group's uncategorized ones in
+    /// their order. Nothing changes if one of them shares a name with a launcher already there.
+    pub fn delete_subgroup_keeping_launchers(
+        &mut self,
+        subgroup_id: SubgroupId,
+    ) -> Result<(), ApplicationError> {
+        self.apply_edit(move |config| {
+            let group_id = config
+                .locate_subgroup(subgroup_id)
+                .map(|(group, _)| group.id)
+                .ok_or(ApplicationError::SubgroupNotFound(subgroup_id))?;
+            let group = find_group_mut(config, group_id)?;
+            let section = group.section;
+            let index = group
+                .subgroups
+                .iter()
+                .position(|subgroup| subgroup.id == subgroup_id)
+                .ok_or(ApplicationError::SubgroupNotFound(subgroup_id))?;
+            let launchers = group.subgroups.remove(index).items;
+            let target = group.uncategorized_id_or_insert();
+            let uncategorized = group
+                .subgroup_mut(target)
+                .ok_or(ApplicationError::SubgroupNotFound(target))?;
+            for launcher in launchers {
+                let name = launcher.name().to_owned();
+                uncategorized
+                    .add_launcher(section, launcher)
+                    .map_err(|error| match error {
+                        despatch_domain::ValidationError::DuplicateLauncherName { .. } => {
+                            ApplicationError::UncategorizedNameTaken(name)
+                        }
+                        other => ApplicationError::Validation(other),
+                    })?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn reorder_subgroups(
         &mut self,
         group_id: GroupId,
@@ -422,6 +489,45 @@ impl Application {
             Ok(())
         })?;
         Ok(launcher_id)
+    }
+
+    /// Adds a launcher to `group_id` without a category, making the group's uncategorized subgroup
+    /// in the same save if it has none yet.
+    pub fn add_uncategorized_launcher(
+        &mut self,
+        group_id: GroupId,
+        launcher: Launcher,
+    ) -> Result<LauncherId, ApplicationError> {
+        let launcher_id = launcher.id();
+        self.apply_edit(move |config| {
+            let group = find_group_mut(config, group_id)?;
+            let section = group.section;
+            let subgroup_id = group.uncategorized_id_or_insert();
+            group
+                .subgroup_mut(subgroup_id)
+                .ok_or(ApplicationError::SubgroupNotFound(subgroup_id))?
+                .add_launcher(section, launcher)?;
+            Ok(())
+        })?;
+        Ok(launcher_id)
+    }
+
+    /// Takes a launcher out of its category, to the end of `group_id`'s uncategorized servers.
+    pub fn uncategorize_launcher(
+        &mut self,
+        launcher_id: LauncherId,
+        source_subgroup_id: SubgroupId,
+        group_id: GroupId,
+    ) -> Result<(), ApplicationError> {
+        self.apply_edit(move |config| {
+            let group = find_group_mut(config, group_id)?;
+            let target = group.uncategorized_id_or_insert();
+            let index = group
+                .subgroup(target)
+                .map_or(0, |subgroup| subgroup.items.len());
+            config.move_launcher(launcher_id, source_subgroup_id, target, index)?;
+            Ok(())
+        })
     }
 
     pub fn edit_launcher(

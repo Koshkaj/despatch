@@ -129,9 +129,8 @@ pub fn describe(scene: &Scene<'_>) -> Vec<Node> {
     if !presenters::is_searching(state)
         && let Some(Destination::Group(group_id)) = scene.destination
     {
-        let (segment_nodes, has_segments) = segment_nodes(scene, group_id);
-        segmented = has_segments;
-        nodes.extend(segment_nodes);
+        segmented = true;
+        nodes.extend(segment_nodes(scene, group_id));
     }
 
     nodes.extend(row_and_footer_nodes(scene, segmented));
@@ -147,6 +146,10 @@ fn row_and_footer_nodes(scene: &Scene<'_>, segmented: bool) -> Vec<Node> {
         if let Some(trailing) = &row.trailing {
             label.push_str(", ");
             label.push_str(trailing);
+        }
+        if let Some(health) = row.health {
+            label.push_str(", ");
+            label.push_str(crate::views::health_label(health));
         }
         node(
             Role::Button,
@@ -168,20 +171,10 @@ fn row_and_footer_nodes(scene: &Scene<'_>, segmented: bool) -> Vec<Node> {
     nodes
 }
 
-/// The segmented control of the open group, and whether it is drawn at all: a group with no
-/// category shows an empty state with its own Add category button instead.
-fn segment_nodes(scene: &Scene<'_>, group_id: despatch_domain::GroupId) -> (Vec<Node>, bool) {
+/// The segmented control of the open group: "All", each category, and "Add category". It is drawn
+/// even for a group with no category yet, whose servers are all under "All".
+fn segment_nodes(scene: &Scene<'_>, group_id: despatch_domain::GroupId) -> Vec<Node> {
     let segments = presenters::segments(scene.state, group_id);
-    if segments.is_empty() {
-        let add = node(
-            Role::Button,
-            "Add category",
-            false,
-            None,
-            Some(Action::AddCategory),
-        );
-        return (vec![add], false);
-    }
     let names: Vec<&str> = segments
         .iter()
         .map(|segment| segment.name.as_str())
@@ -217,7 +210,7 @@ fn segment_nodes(scene: &Scene<'_>, group_id: despatch_domain::GroupId) -> (Vec<
         add_frame,
         Some(Action::AddCategory),
     ));
-    (nodes, true)
+    nodes
 }
 
 fn destination_node(scene: &Scene<'_>, row: presenters::SidebarRow, frame: Rect) -> Node {

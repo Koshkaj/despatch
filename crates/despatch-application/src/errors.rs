@@ -38,4 +38,9 @@ pub enum ApplicationError {
     FileReveal(PortError),
     #[error("the reachability check could not run: {0}")]
     HostProbe(PortError),
+    #[error(
+        "“{0}” cannot be kept: a server of that name already has no category in this group. \
+         Rename one of them, or delete the category without keeping its servers."
+    )]
+    UncategorizedNameTaken(String),
 }

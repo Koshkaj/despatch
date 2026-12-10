@@ -16,7 +16,7 @@ pub use color::{ColorViolation, LabelColor};
 pub use config::{AppConfig, CURRENT_SCHEMA_VERSION};
 pub use group::{Group, GroupId, Section, Subgroup, SubgroupId};
 pub use launcher::{
-    AgentLauncher, AgentProvider, CustomCommand, CustomLauncher, Launcher, LauncherId,
+    AgentLauncher, AgentProvider, CustomCommand, CustomLauncher, HealthCheck, Launcher, LauncherId,
     LauncherKind, SshLauncher, SshPort,
 };
 pub use path_template::{ExpansionContext, PathExpansionError, PathTemplate};

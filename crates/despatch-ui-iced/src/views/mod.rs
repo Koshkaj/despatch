@@ -14,6 +14,7 @@ use iced::{Center, Element, Fill, Padding, Right, Theme, window};
 
 use crate::app_shell::{AppShell, ContextTarget, Drag, Message, PANEL_WIDTH, SEARCH_ID};
 use crate::drag_layer::DragLayer;
+use crate::health::Badge;
 use crate::icons::{IconSet, Symbol, Tint};
 use crate::presenters::{self, Destination, ListRow, Segment, SidebarRow};
 use crate::shortcuts::{self, Shortcut};
@@ -44,6 +45,9 @@ const ACTION_BUTTON_SIZE: f32 = 24.0;
 const ACTION_SPACING: f32 = 2.0;
 /// The widest a row's trailing tag gets before it is shortened.
 const TRAILING_MAX: f32 = 190.0;
+/// The health badge's symbol, and the gap between it and its word.
+const HEALTH_SYMBOL: f32 = 13.0;
+const HEALTH_SPACING: f32 = 4.0;
 /// Room for the scrollbar, so nothing is ever drawn underneath one.
 const SCROLLBAR_GUTTER: f32 = 12.0;
 /// The list's width: the panel less the sidebar, the pane's padding, and the scrollbar's gutter.
@@ -526,16 +530,9 @@ fn pane(shell: &AppShell) -> Element<'_, Message> {
         body = body.push(settings::pane(shell));
     } else {
         if !searching && let Some(Destination::Group(group_id)) = shell.destination {
+            // Drawn even before the group has a category: "All" holds its servers, and "+" is
+            // where the first category comes from.
             let segments = presenters::segments(state, group_id);
-            if segments.is_empty() {
-                return pane_container(body.push(empty_state(
-                    &shell.icons,
-                    Symbol::Category,
-                    "No categories yet",
-                    "A category sorts this group's servers into sets.",
-                    Some(("Add category", Message::AddSubgroup)),
-                )));
-            }
             body = body.push(
                 container(segmented_control(shell, segments)).padding(Padding {
                     top: 0.0,
@@ -573,6 +570,11 @@ fn segmented_control(shell: &AppShell, segments: Vec<Segment>) -> Element<'_, Me
     let selected = shell.segment;
     let drag = shell.drag;
     let hovered_subgroup = shell.hovered_subgroup;
+    let all_drop = all_drop_state(
+        drag,
+        shell.hovered_all,
+        crate::app_shell::drag_leaves_category(shell, drag),
+    );
     let add_icon = shell.icons.get(Symbol::Add, Tint::Secondary);
 
     responsive(move |size| {
@@ -585,12 +587,16 @@ fn segmented_control(shell: &AppShell, segments: Vec<Segment>) -> Element<'_, Me
             .min(segments.len());
         let (shown, hidden) = segments.split_at(fitting);
 
-        let mut pills = row![segment_button(
-            "All".to_owned(),
-            selected.is_none(),
-            Message::SelectSegment(None),
-            DropState::Idle,
-        )]
+        let mut pills = row![
+            mouse_area(segment_button(
+                "All".to_owned(),
+                selected.is_none(),
+                Message::SelectSegment(None),
+                all_drop,
+            ))
+            .on_enter(Message::HoverAll)
+            .on_exit(Message::LeaveAll)
+        ]
         .spacing(SEGMENT_GAP)
         .height(Fill);
         for segment in shown {
@@ -778,6 +784,21 @@ fn drop_state(
     }
 }
 
+/// How "All" presents itself to the drag in progress: dropping a launcher on it takes the launcher
+/// out of its category, so it offers itself only to a launcher that has one.
+fn all_drop_state(drag: Option<Drag>, hovered_all: bool, leaves_category: bool) -> DropState {
+    match drag {
+        Some(drag) if drag.lifted && leaves_category => {
+            if hovered_all {
+                DropState::Engaged
+            } else {
+                DropState::Available
+            }
+        }
+        _ => DropState::Idle,
+    }
+}
+
 /// The launcher rows, or what to do when there are none.
 fn list<'a>(shell: &'a AppShell, rows: &[ListRow]) -> Element<'a, Message> {
     let state = &shell.application.state;
@@ -896,8 +917,17 @@ fn launcher_row(icons: &IconSet, row_data: &ListRow, state: RowState) -> Element
             presenters::text_width(trailing, DETAIL_SIZE).min(TRAILING_MAX)
         })
     };
-    let labels_width =
-        LIST_WIDTH - ROW_PADDING * 2.0 - ICON_TILE - ROW_SPACING * 2.0 - trailing_width;
+    // The badge stays beside the hover actions rather than giving way to them: it is the one
+    // thing on the row that changes on its own.
+    let health_width = row_data
+        .health
+        .map_or(0.0, |badge| health_badge_width(badge) + ROW_SPACING);
+    let labels_width = LIST_WIDTH
+        - ROW_PADDING * 2.0
+        - ICON_TILE
+        - ROW_SPACING * 2.0
+        - trailing_width
+        - health_width;
     let trailing: Element<'static, Message> = match (state.show_actions, trailing_text) {
         (false, Some(trailing)) => text(trailing)
             .size(DETAIL_SIZE)
@@ -912,15 +942,18 @@ fn launcher_row(icons: &IconSet, row_data: &ListRow, state: RowState) -> Element
             })
             .into(),
     };
-    let content = row![
+    let mut content = row![
         icon_tile(icons, tile.symbol, tile.color),
         container(row_labels(&tile.name, &tile.detail, labels_width))
             .width(Fill)
             .clip(true),
-        trailing,
     ]
     .spacing(ROW_SPACING)
     .align_y(Center);
+    if let Some(badge) = row_data.health {
+        content = content.push(health_badge(icons, badge));
+    }
+    let content = content.push(trailing);
 
     let RowState {
         selected,
@@ -950,6 +983,60 @@ fn launcher_row(icons: &IconSet, row_data: &ListRow, state: RowState) -> Element
         Message::HoverTile(Some(launcher_id)),
         Message::LeaveTile(launcher_id),
     )
+}
+
+/// The words a health badge says, which are also what `VoiceOver` reads.
+pub(crate) const fn health_label(badge: Badge) -> &'static str {
+    match badge {
+        Badge::Checking => "Checking…",
+        Badge::Healthy => "Online",
+        Badge::Unhealthy => "Offline",
+    }
+}
+
+fn health_badge_width(badge: Badge) -> f32 {
+    let label = presenters::text_width(health_label(badge), DETAIL_SIZE);
+    match badge {
+        Badge::Checking => label,
+        Badge::Healthy | Badge::Unhealthy => HEALTH_SYMBOL + HEALTH_SPACING + label,
+    }
+}
+
+/// What a server's health check found: a symbol and a word, never color alone.
+fn health_badge(icons: &IconSet, badge: Badge) -> Element<'static, Message> {
+    let (glyph, label): (Option<(Symbol, Tint)>, Element<'static, Message>) = match badge {
+        Badge::Checking => (
+            None,
+            text(health_label(badge))
+                .size(DETAIL_SIZE)
+                .wrapping(Wrapping::None)
+                .style(style::tertiary_text)
+                .into(),
+        ),
+        Badge::Healthy => (
+            Some((Symbol::Success, Tint::Success)),
+            text(health_label(badge))
+                .size(DETAIL_SIZE)
+                .font(typography::MEDIUM)
+                .wrapping(Wrapping::None)
+                .style(style::success_text)
+                .into(),
+        ),
+        Badge::Unhealthy => (
+            Some((Symbol::Unhealthy, Tint::Danger)),
+            text(health_label(badge))
+                .size(DETAIL_SIZE)
+                .font(typography::MEDIUM)
+                .wrapping(Wrapping::None)
+                .style(style::error_text)
+                .into(),
+        ),
+    };
+    let mut badge_row = row![].spacing(HEALTH_SPACING).align_y(Center);
+    if let Some((glyph, tint)) = glyph {
+        badge_row = badge_row.push(symbol(icons, glyph, tint, HEALTH_SYMBOL));
+    }
+    badge_row.push(label).into()
 }
 
 /// A row's two lines: its name and what it connects to.
@@ -1100,13 +1187,8 @@ fn footer(shell: &AppShell) -> Element<'_, Message> {
 pub(crate) fn add_action(shell: &AppShell) -> Option<(&'static str, Message)> {
     match shell.destination {
         None => Some(("New group", Message::AddGroup)),
-        Some(Destination::Group(group_id)) => {
-            if presenters::segments(&shell.application.state, group_id).is_empty() {
-                Some(("New category", Message::AddSubgroup))
-            } else {
-                Some(("New server", Message::AddLauncher))
-            }
-        }
+        // A server needs no category, so a group always offers one.
+        Some(Destination::Group(_)) => Some(("New server", Message::AddLauncher)),
         Some(Destination::Recent | Destination::Settings) => None,
     }
 }
@@ -1430,7 +1512,35 @@ pub mod layout {
 
 #[cfg(test)]
 mod tests {
-    use super::{DropState, LIST_WIDTH, drop_state, segment_width};
+    use super::{DropState, LIST_WIDTH, all_drop_state, drop_state, segment_width};
+
+    #[test]
+    fn all_offers_itself_only_to_a_carried_launcher_that_has_a_category() {
+        let pressed = crate::app_shell::Drag::new(
+            despatch_domain::LauncherId::new(),
+            despatch_domain::SubgroupId::new(),
+        );
+        let carried = crate::app_shell::Drag {
+            lifted: true,
+            ..pressed
+        };
+
+        assert_eq!(all_drop_state(None, true, true), DropState::Idle);
+        assert_eq!(all_drop_state(Some(pressed), true, true), DropState::Idle);
+        assert_eq!(
+            all_drop_state(Some(carried), true, false),
+            DropState::Idle,
+            "a launcher with no category is already only under All"
+        );
+        assert_eq!(
+            all_drop_state(Some(carried), false, true),
+            DropState::Available
+        );
+        assert_eq!(
+            all_drop_state(Some(carried), true, true),
+            DropState::Engaged
+        );
+    }
 
     #[test]
     fn only_the_categories_a_drag_could_land_in_offer_themselves() {

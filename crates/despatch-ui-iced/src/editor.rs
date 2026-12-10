@@ -1,7 +1,7 @@
 use despatch_application::Reachability;
 use despatch_domain::{
-    ColorViolation, GroupId, LabelColor, Launcher, LauncherId, PathTemplate, SshLauncher, SshPort,
-    SubgroupId,
+    ColorViolation, GroupId, HealthCheck, LabelColor, Launcher, LauncherId, PathTemplate,
+    SshLauncher, SshPort, SubgroupId,
 };
 use iced::widget::text_editor;
 
@@ -15,6 +15,7 @@ pub enum Field {
     Port,
     IdentityFile,
     Args,
+    HealthPort,
 }
 
 /// A validation failure, attached to the field that caused it whenever one can be identified.
@@ -38,6 +39,17 @@ impl FormError {
             message: message.into(),
         }
     }
+}
+
+/// Where a launcher is saved: into one of its group's categories, or into the group with none.
+///
+/// A launcher without a category lives in the group's unnamed subgroup, which may not exist until
+/// the first one is saved. Naming the group rather than that subgroup means the editor never has to
+/// make it just to offer the choice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Placement {
+    Category(SubgroupId),
+    Uncategorized(GroupId),
 }
 
 /// Whether an editor creates a new entity or replaces an existing one.
@@ -218,11 +230,11 @@ impl NameDraft {
 /// the same validation.
 #[derive(Debug)]
 pub struct LauncherDraft {
-    /// The category the launcher is saved into. When it differs from [`Self::origin`] for an
-    /// existing launcher, saving also moves it.
-    pub subgroup_id: SubgroupId,
+    /// Where the launcher is saved. When it differs from [`Self::origin`] for an existing
+    /// launcher, saving also moves it.
+    pub placement: Placement,
     /// The category the launcher lived in when the editor opened.
-    pub origin: SubgroupId,
+    pub origin: Placement,
     /// The categories the editor offers to choose between, in config order. Empty when there is
     /// nothing to choose.
     pub categories: Vec<CategoryChoice>,
@@ -239,15 +251,19 @@ pub struct LauncherDraft {
     pub color: String,
     /// Whether the additional-settings disclosure is open.
     pub advanced: bool,
+    /// Whether the server's health is checked when the panel opens. On unless switched off.
+    pub health_enabled: bool,
+    /// The port the health check dials. Blank means a ping instead.
+    pub health_port: String,
     /// What the last reachability check found, for the host and port it was run against.
     pub reachability: ReachabilityState,
     pub error: Option<FormError>,
 }
 
-/// One category a launcher can be saved into.
+/// One category a launcher can be saved into, or none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CategoryChoice {
-    pub id: SubgroupId,
+    pub id: Placement,
     pub name: String,
 }
 
@@ -280,10 +296,10 @@ pub enum ReachabilityState {
 impl LauncherDraft {
     /// An empty server draft.
     #[must_use]
-    pub fn new(subgroup_id: SubgroupId) -> Self {
+    pub fn new(placement: Placement) -> Self {
         Self {
-            subgroup_id,
-            origin: subgroup_id,
+            placement,
+            origin: placement,
             categories: Vec::new(),
             target: Target::New,
             name: String::new(),
@@ -295,6 +311,8 @@ impl LauncherDraft {
             args: text_editor::Content::new(),
             color: String::new(),
             advanced: false,
+            health_enabled: true,
+            health_port: String::new(),
             reachability: ReachabilityState::Untested,
             error: None,
         }
@@ -311,14 +329,10 @@ impl LauncherDraft {
         self
     }
 
-    /// Saves the launcher into `subgroup_id`, if it is one of the categories on offer.
-    pub fn select_category(&mut self, subgroup_id: SubgroupId) {
-        if self
-            .categories
-            .iter()
-            .any(|choice| choice.id == subgroup_id)
-        {
-            self.subgroup_id = subgroup_id;
+    /// Saves the launcher into `placement`, if it is one of the choices on offer.
+    pub fn select_category(&mut self, placement: Placement) {
+        if self.categories.iter().any(|choice| choice.id == placement) {
+            self.placement = placement;
         }
     }
 
@@ -327,17 +341,17 @@ impl LauncherDraft {
     pub fn selected_category(&self) -> Option<&CategoryChoice> {
         self.categories
             .iter()
-            .find(|choice| choice.id == self.subgroup_id)
+            .find(|choice| choice.id == self.placement)
     }
 
     /// A draft pre-filled from an existing server, keeping its identifier. Only SSH launchers
     /// can be edited; anything else in an older config is left as it is.
     #[must_use]
-    pub fn edit(subgroup_id: SubgroupId, launcher: &Launcher) -> Option<Self> {
+    pub fn edit(placement: Placement, launcher: &Launcher) -> Option<Self> {
         let Launcher::Ssh(ssh) = launcher else {
             return None;
         };
-        let mut draft = Self::new(subgroup_id);
+        let mut draft = Self::new(placement);
         draft.target = Target::Existing(ssh.id);
         draft.color = ssh.color.map(LabelColor::to_hex).unwrap_or_default();
         draft.name.clone_from(&ssh.name);
@@ -354,10 +368,16 @@ impl LauncherDraft {
             .map(|path| path.as_str().to_owned())
             .unwrap_or_default();
         draft.args = text_editor::Content::with_text(&ssh.extra_args.join("\n"));
+        draft.health_enabled = ssh.health_check != HealthCheck::Off;
+        if let HealthCheck::Tcp { port } = ssh.health_check {
+            draft.health_port = port.get().to_string();
+        }
         // A launcher that already uses an additional setting opens with them in view, so editing
         // never hides a value the user set earlier.
-        draft.advanced =
-            !draft.port.is_empty() || !draft.identity_file.is_empty() || !ssh.extra_args.is_empty();
+        draft.advanced = !draft.port.is_empty()
+            || !draft.identity_file.is_empty()
+            || !ssh.extra_args.is_empty()
+            || !ssh.health_check.is_default();
         Some(draft)
     }
 
@@ -370,6 +390,7 @@ impl LauncherDraft {
             Field::User => &self.user,
             Field::Port => &self.port,
             Field::IdentityFile => &self.identity_file,
+            Field::HealthPort => &self.health_port,
             // The arguments are not a single-line field, and the color is held as its own text.
             Field::Args | Field::Color => "",
         }
@@ -383,6 +404,7 @@ impl LauncherDraft {
             Field::User => self.user = value,
             Field::Port => self.port = value,
             Field::IdentityFile => self.identity_file = value,
+            Field::HealthPort => self.health_port = value,
             Field::Args | Field::Color => return,
         }
         self.clear_error(field);
@@ -540,10 +562,34 @@ impl LauncherDraft {
         ssh.port = port;
         ssh.identity_file = parse_path(&self.identity_file, Field::IdentityFile, "Identity file")?;
         ssh.extra_args = self.parsed_args();
+        ssh.health_check = self.health_check()?;
         if let Target::Existing(launcher_id) = self.target {
             ssh.id = launcher_id;
         }
         Ok(Launcher::Ssh(ssh))
+    }
+
+    /// The health check the draft asks for. A blank port is a ping, and a port that is no port is
+    /// an error on that field, never quietly a ping. The port is only read while the check is on,
+    /// so switching the check off never leaves a stray error behind.
+    fn health_check(&self) -> Result<HealthCheck, FormError> {
+        if !self.health_enabled {
+            return Ok(HealthCheck::Off);
+        }
+        let port = self.health_port.trim();
+        if port.is_empty() {
+            return Ok(HealthCheck::Icmp);
+        }
+        port.parse::<u16>()
+            .ok()
+            .and_then(SshPort::new)
+            .map(|port| HealthCheck::Tcp { port })
+            .ok_or_else(|| {
+                FormError::field(
+                    Field::HealthPort,
+                    "Use a port from 1 to 65535, or leave it blank to ping.",
+                )
+            })
     }
 
     /// One argument per non-empty line, kept as separate argv entries rather than one string.
@@ -594,13 +640,15 @@ fn parse_path(
 
 #[cfg(test)]
 mod tests {
-    use despatch_domain::{GroupId, LabelColor, Launcher, SshLauncher, SshPort, SubgroupId};
+    use despatch_domain::{
+        GroupId, HealthCheck, LabelColor, Launcher, SshLauncher, SshPort, SubgroupId,
+    };
     use iced::widget::text_editor;
 
-    use super::{Field, LauncherDraft, NameDraft, NameTarget, Target};
+    use super::{Field, LauncherDraft, NameDraft, NameTarget, Placement, Target};
 
     fn server_draft() -> LauncherDraft {
-        LauncherDraft::new(SubgroupId::new())
+        LauncherDraft::new(Placement::Category(SubgroupId::new()))
     }
 
     #[test]
@@ -652,6 +700,51 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_pinged_by_default_unless_a_port_is_given_or_the_check_is_off() {
+        let mut draft = server_draft();
+        draft.set(Field::Name, "API".to_owned());
+        draft.set(Field::Host, "api.example.com".to_owned());
+        draft.set(Field::User, "deploy".to_owned());
+        let health = |draft: &LauncherDraft| match draft.build().expect("valid draft") {
+            Launcher::Ssh(ssh) => ssh.health_check,
+            _ => panic!("expected an SSH launcher"),
+        };
+        assert_eq!(health(&draft), HealthCheck::Icmp, "a new server is pinged");
+
+        draft.set(Field::HealthPort, "nope".to_owned());
+        assert_eq!(draft.build().unwrap_err().field, Some(Field::HealthPort));
+        draft.set(Field::HealthPort, "8080".to_owned());
+        let dialled = HealthCheck::Tcp {
+            port: SshPort::new(8080).expect("valid port"),
+        };
+        assert_eq!(health(&draft), dialled);
+
+        let reopened =
+            LauncherDraft::edit(draft.placement, &draft.build().expect("valid")).expect("ssh");
+        assert!(reopened.health_enabled);
+        assert!(
+            reopened.advanced,
+            "a port that is not the default is not hidden"
+        );
+        assert_eq!(reopened.health_port, "8080");
+
+        draft.health_enabled = false;
+        draft.set(Field::HealthPort, "nope".to_owned());
+        assert_eq!(
+            health(&draft),
+            HealthCheck::Off,
+            "a check that is off ignores its port"
+        );
+        let plain = LauncherDraft::edit(
+            draft.placement,
+            &Launcher::Ssh(SshLauncher::new("API", "api.example.com", "deploy").expect("valid")),
+        )
+        .expect("ssh");
+        assert!(plain.health_enabled);
+        assert!(!plain.advanced, "the default ping opens nothing");
+    }
+
+    #[test]
     fn an_untouched_port_override_falls_back_to_the_standard_ssh_port() {
         let mut draft = server_draft();
         draft.set(Field::Name, "API".to_owned());
@@ -671,8 +764,11 @@ mod tests {
         assert!(!draft.advanced);
 
         let mut ssh = SshLauncher::new("API", "api.example.com", "deploy").expect("ssh");
-        let plain =
-            LauncherDraft::edit(SubgroupId::new(), &Launcher::Ssh(ssh.clone())).expect("a server");
+        let plain = LauncherDraft::edit(
+            Placement::Category(SubgroupId::new()),
+            &Launcher::Ssh(ssh.clone()),
+        )
+        .expect("a server");
         assert!(!plain.advanced, "nothing to reveal on a default connection");
         assert!(
             plain.port.is_empty(),
@@ -681,7 +777,8 @@ mod tests {
 
         ssh.port = SshPort::new(2222).expect("valid port");
         let overridden =
-            LauncherDraft::edit(SubgroupId::new(), &Launcher::Ssh(ssh)).expect("a server");
+            LauncherDraft::edit(Placement::Category(SubgroupId::new()), &Launcher::Ssh(ssh))
+                .expect("a server");
         assert!(overridden.advanced, "an override must not be hidden");
         assert_eq!(overridden.port, "2222");
     }
@@ -708,9 +805,9 @@ mod tests {
         let mut ssh = SshLauncher::new("API", "api.example.com", "deploy").expect("ssh");
         ssh.extra_args = vec!["-v".to_owned()];
         let original = Launcher::Ssh(ssh);
-        let subgroup_id = SubgroupId::new();
+        let placement = Placement::Category(SubgroupId::new());
 
-        let mut draft = LauncherDraft::edit(subgroup_id, &original).expect("a server");
+        let mut draft = LauncherDraft::edit(placement, &original).expect("a server");
         assert_eq!(draft.target, Target::Existing(original.id()));
         assert_eq!(draft.host, "api.example.com");
         assert_eq!(draft.args.text().trim_end(), "-v");

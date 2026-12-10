@@ -10,8 +10,10 @@ use iced::widget::text_editor;
 use iced::{Subscription, Task, Theme};
 
 use crate::editor::{
-    CategoryChoice, Field, LauncherDraft, NameDraft, NameTarget, ReachabilityState, Target,
+    CategoryChoice, Field, LauncherDraft, NameDraft, NameTarget, Placement, ReachabilityState,
+    Target,
 };
+use crate::health::{self, HealthBook};
 use crate::icons::{IconSet, Tint};
 use crate::presenters::{self, Destination, ListRow};
 use crate::shortcuts::{self, Shortcut};
@@ -88,6 +90,10 @@ pub enum OpenAtLogin {
     Unavailable,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the panel — pinned, on screen, reduced motion, All hovered"
+)]
 pub struct AppShell {
     pub application: Application,
     pub startup_error: Option<String>,
@@ -100,6 +106,8 @@ pub struct AppShell {
     /// The category segment under the pointer, which is the drop target while a launcher is being
     /// dragged.
     pub hovered_subgroup: Option<SubgroupId>,
+    /// Whether the pointer is over "All", which takes a dragged launcher out of its category.
+    pub hovered_all: bool,
     /// The launcher currently held by the pointer, if the press landed on a row.
     pub drag: Option<Drag>,
     /// The server group currently held by the pointer, if the press landed on its sidebar row.
@@ -124,6 +132,8 @@ pub struct AppShell {
     pub reduce_motion: bool,
     /// Whether Despatch opens at login, once the system has been asked.
     pub open_at_login: Option<OpenAtLogin>,
+    /// The health of the servers that ask to be checked, as found since the app started.
+    pub health: HealthBook,
     /// The terminals Settings offers, the system's default first. Read when Settings opens rather
     /// than on every frame, because finding installed applications asks Launch Services.
     pub terminals: Vec<TerminalPick>,
@@ -182,6 +192,7 @@ impl AppShell {
             hovered_tile: None,
             hovered_group: None,
             hovered_subgroup: None,
+            hovered_all: false,
             drag: None,
             group_drag: None,
             appearance: choice,
@@ -193,6 +204,7 @@ impl AppShell {
             deactivated_at: None,
             reduce_motion: appearance.reduce_motion,
             open_at_login: None,
+            health: HealthBook::default(),
             terminals: Vec::new(),
             menu_bar: MenuBar::default(),
             status_token: 0,
@@ -232,13 +244,20 @@ impl AppShell {
     /// The launchers the list pane shows right now, in the order it shows them.
     #[must_use]
     pub fn rows(&self) -> Vec<ListRow> {
-        presenters::list_rows(
+        let mut rows = presenters::list_rows(
             &self.application.state,
             self.destination,
             self.segment,
             &self.application.recent_launches(),
             SystemTime::now(),
-        )
+        );
+        for row in &mut rows {
+            row.health = match self.launcher(row.tile.id) {
+                Some((_, Launcher::Ssh(ssh))) => self.health.badge(ssh),
+                _ => None,
+            };
+        }
+        rows
     }
 
     /// The group the sidebar points at, if it points at one.
@@ -316,6 +335,13 @@ pub enum Message {
     HoverTile(Option<LauncherId>),
     HoverGroup(Option<GroupId>),
     HoverSubgroup(Option<SubgroupId>),
+    /// The pointer entered or left "All" in the segmented control.
+    HoverAll,
+    LeaveAll,
+    /// Takes a launcher out of its category, leaving it under "All".
+    UncategorizeLauncher(LauncherId),
+    /// The delete-category sheet's "keep its servers" checkbox changed.
+    KeepCategoryServers(bool),
     /// The pointer left this row. It clears the hover only if this row still holds it: moving
     /// up or left, the row entered is told before the row left, and an unconditional clear would
     /// wipe out the hover that was just set.
@@ -356,7 +382,7 @@ pub enum Message {
     DeleteLauncherRequested(LauncherId),
     DraftFieldChanged(Field, String),
     DraftArgsEdited(text_editor::Action),
-    DraftCategorySelected(SubgroupId),
+    DraftCategorySelected(Placement),
     DraftColorChanged(String),
     DraftColorSelected(LabelColor),
     DraftColorCleared,
@@ -368,6 +394,12 @@ pub enum Message {
         outcome: Result<Reachability, String>,
     },
     SaveLauncher,
+    DraftHealthToggled(bool),
+    /// One health-check attempt came back.
+    HealthChecked {
+        attempt: health::Attempt,
+        healthy: bool,
+    },
 
     AppearanceSelected(AppearanceChoice),
     DismissStatus(u64),
@@ -621,6 +653,16 @@ fn apply(shell: &mut AppShell, message: Message) -> Task<Message> {
         Message::HoverTile(launcher_id) => shell.hovered_tile = launcher_id,
         Message::HoverGroup(group_id) => shell.hovered_group = group_id,
         Message::HoverSubgroup(subgroup_id) => shell.hovered_subgroup = subgroup_id,
+        Message::HoverAll => shell.hovered_all = true,
+        Message::LeaveAll => shell.hovered_all = false,
+        Message::UncategorizeLauncher(launcher_id) => uncategorize(shell, launcher_id),
+        Message::KeepCategoryServers(keep) => {
+            if let Some(Dialog::DeleteSubgroup { keep_launchers, .. }) =
+                &mut shell.application.state.dialog
+            {
+                *keep_launchers = keep;
+            }
+        }
         Message::LeaveTile(launcher_id) => {
             if shell.hovered_tile == Some(launcher_id) {
                 shell.hovered_tile = None;
@@ -646,6 +688,7 @@ fn apply(shell: &mut AppShell, message: Message) -> Task<Message> {
             shell.drag = None;
             shell.group_drag = None;
             shell.hovered_subgroup = None;
+            shell.hovered_all = false;
         }
         Message::PressGroup(group_id) => {
             if shell.application.state.dialog.is_none() {
@@ -730,7 +773,11 @@ fn apply(shell: &mut AppShell, message: Message) -> Task<Message> {
             );
         }
         Message::DeleteSubgroupRequested(subgroup_id) => {
-            shell.application.state.dialog = Some(Dialog::DeleteSubgroup { subgroup_id });
+            // The servers go with their category unless the box is ticked to keep them.
+            shell.application.state.dialog = Some(Dialog::DeleteSubgroup {
+                subgroup_id,
+                keep_launchers: false,
+            });
         }
         Message::NameChanged(name) => {
             if let Some(draft) = &mut shell.name_draft {
@@ -771,9 +818,9 @@ fn apply(shell: &mut AppShell, message: Message) -> Task<Message> {
                 draft.edit_args(action);
             }
         }
-        Message::DraftCategorySelected(subgroup_id) => {
+        Message::DraftCategorySelected(placement) => {
             if let Some(draft) = &mut shell.launcher_draft {
-                draft.select_category(subgroup_id);
+                draft.select_category(placement);
             }
         }
         Message::DraftColorChanged(color) => {
@@ -815,7 +862,22 @@ fn apply(shell: &mut AppShell, message: Message) -> Task<Message> {
                 };
             }
         }
-        Message::SaveLauncher => save_launcher(shell),
+        Message::SaveLauncher => {
+            save_launcher(shell);
+            // A server that now asks for a check, or for a different one, gets its answer at once
+            // rather than the next time the panel opens.
+            return check_health(shell);
+        }
+        Message::DraftHealthToggled(enabled) => {
+            if let Some(draft) = &mut shell.launcher_draft {
+                draft.health_enabled = enabled;
+            }
+        }
+        Message::HealthChecked { attempt, healthy } => {
+            if let Some(next) = shell.health.record(&attempt, healthy, Instant::now()) {
+                return health_attempt(shell, next, health::BACKOFF);
+            }
+        }
 
         Message::AppearanceSelected(choice) => return select_appearance(shell, choice),
         Message::DismissStatus(token) => {
@@ -1127,6 +1189,7 @@ fn escape(shell: &mut AppShell) -> Task<Message> {
         shell.drag = None;
         shell.group_drag = None;
         shell.hovered_subgroup = None;
+        shell.hovered_all = false;
     } else if presenters::is_searching(&shell.application.state) {
         shell.application.state.set_search_query(String::new());
     } else {
@@ -1249,10 +1312,13 @@ fn accessibility_press(shell: &mut AppShell, index: usize) -> Task<Message> {
 fn show_panel(shell: &mut AppShell) -> Task<Message> {
     check_config_file(shell);
     shell.config_check += 1;
-    let checks = after(
-        CONFIG_CHECK_INTERVAL,
-        Message::CheckConfigFile(shell.config_check),
-    );
+    let checks = Task::batch([
+        after(
+            CONFIG_CHECK_INTERVAL,
+            Message::CheckConfigFile(shell.config_check),
+        ),
+        check_health(shell),
+    ]);
     shell.panel_visible = true;
     shell.menu_bar.set_highlighted(true);
     let Some(window_id) = shell.window_id else {
@@ -1265,6 +1331,51 @@ fn show_panel(shell: &mut AppShell) -> Task<Message> {
         focus(SEARCH_ID),
         checks,
     ])
+}
+
+/// Checks every server that asks for a health check and has no recent verdict (see
+/// [`HealthBook::due`]).
+fn check_health(shell: &mut AppShell) -> Task<Message> {
+    let servers = shell
+        .application
+        .state
+        .config
+        .launchers()
+        .filter_map(|(_, launcher)| match launcher {
+            Launcher::Ssh(ssh) => Some(ssh),
+            _ => None,
+        });
+    let attempts = shell.health.due(servers, Instant::now());
+    Task::batch(
+        attempts
+            .into_iter()
+            .map(|attempt| health_attempt(shell, attempt, Duration::ZERO)),
+    )
+}
+
+/// Sends one health-check attempt after `delay`, reporting back through
+/// [`Message::HealthChecked`].
+///
+/// Each attempt waits and probes on a thread of its own, as [`after`] does: a host that does not
+/// answer holds its thread for the whole timeout, and the task executor's few threads are needed
+/// for everything else.
+fn health_attempt(shell: &AppShell, attempt: health::Attempt, delay: Duration) -> Task<Message> {
+    let probe = shell.application.host_probe();
+    let (sender, receiver) = iced::futures::channel::oneshot::channel();
+    // A thread that died without answering counts as an attempt that failed.
+    let failed = Message::HealthChecked {
+        attempt: attempt.clone(),
+        healthy: false,
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        // A check that could not even run proves nothing good about the server.
+        let healthy =
+            Application::check_health(&probe, attempt.target.host.clone(), attempt.target.check)
+                .unwrap_or(false);
+        let _ = sender.send(Message::HealthChecked { attempt, healthy });
+    });
+    Task::future(async move { receiver.await.unwrap_or(failed) })
 }
 
 /// Takes in an edit made to the config file outside the app (see
@@ -1300,6 +1411,7 @@ fn hide_panel(shell: &mut AppShell, return_focus: bool) -> Task<Message> {
     shell.hovered_tile = None;
     shell.hovered_group = None;
     shell.hovered_subgroup = None;
+    shell.hovered_all = false;
     let Some(window_id) = shell.window_id else {
         return Task::none();
     };
@@ -1323,37 +1435,41 @@ fn open_name_editor(shell: &mut AppShell, draft: NameDraft, dialog: Dialog) -> T
 
 /// The categories of `group_id`, as choices an editor can offer.
 fn category_choices(shell: &AppShell, group_id: GroupId) -> Vec<CategoryChoice> {
-    shell
-        .group(group_id)
-        .map(|group| {
-            group
-                .subgroups
-                .iter()
-                .map(|subgroup| CategoryChoice {
-                    id: subgroup.id,
-                    name: subgroup.name.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(group) = shell.group(group_id) else {
+        return Vec::new();
+    };
+    std::iter::once(CategoryChoice {
+        id: Placement::Uncategorized(group_id),
+        name: "No category".to_owned(),
+    })
+    .chain(group.categories().map(|subgroup| CategoryChoice {
+        id: Placement::Category(subgroup.id),
+        name: subgroup.name.clone(),
+    }))
+    .collect()
+}
+
+/// Where a launcher living in `subgroup_id` is placed, as the editor names it.
+fn placement_of(shell: &AppShell, subgroup_id: SubgroupId) -> Placement {
+    match shell.subgroup(subgroup_id) {
+        Some((group, subgroup)) if subgroup.is_uncategorized() => {
+            Placement::Uncategorized(group.id)
+        }
+        _ => Placement::Category(subgroup_id),
+    }
 }
 
 /// Opens the launcher editor for a new launcher where the panel is pointing.
 ///
-/// A server goes into the segment that is open; with "All" open, into the first category, with a
-/// choice of the others. A group with no category yet asks for one first, since a launcher always
-/// lives in a category.
+/// A server goes into the segment that is open. With "All" open it belongs to no category, so it
+/// shows up right there, and the editor offers the group's categories to choose one instead.
 fn add_launcher(shell: &mut AppShell) -> Task<Message> {
     let draft = match shell.destination {
         Some(Destination::Group(group_id)) => {
-            let choices = category_choices(shell, group_id);
-            let Some(target) = shell
+            let placement = shell
                 .segment
-                .or_else(|| choices.first().map(|choice| choice.id))
-            else {
-                return apply(shell, Message::AddSubgroup);
-            };
-            LauncherDraft::new(target).with_categories(choices)
+                .map_or(Placement::Uncategorized(group_id), Placement::Category);
+            LauncherDraft::new(placement).with_categories(category_choices(shell, group_id))
         }
         Some(Destination::Recent | Destination::Settings) | None => {
             if shell.destination.is_none() {
@@ -1362,10 +1478,12 @@ fn add_launcher(shell: &mut AppShell) -> Task<Message> {
             return Task::none();
         }
     };
-    let subgroup_id = draft.subgroup_id;
+    let Some(Destination::Group(group_id)) = shell.destination else {
+        return Task::none();
+    };
     shell.launcher_draft = Some(draft);
     shell.name_draft = None;
-    shell.application.state.dialog = Some(Dialog::AddLauncher { subgroup_id });
+    shell.application.state.dialog = Some(Dialog::AddLauncher { group_id });
     focus(LAUNCHER_NAME_ID)
 }
 
@@ -1382,7 +1500,7 @@ fn edit_launcher(shell: &mut AppShell, launcher_id: LauncherId) -> Task<Message>
     let Some((_, launcher)) = shell.launcher(launcher_id) else {
         return Task::none();
     };
-    let Some(draft) = LauncherDraft::edit(subgroup_id, launcher) else {
+    let Some(draft) = LauncherDraft::edit(placement_of(shell, subgroup_id), launcher) else {
         return Task::none();
     };
     let draft = draft.with_categories(category_choices(shell, group_id));
@@ -1486,37 +1604,61 @@ fn save_launcher(shell: &mut AppShell) {
         }
     };
     let launcher_id = launcher.id();
-    let subgroup_id = draft.subgroup_id;
+    let placement = draft.placement;
     let origin = draft.origin;
-    let outcome = match draft.target {
-        Target::New => shell
+    let outcome = match (draft.target, placement) {
+        (Target::New, Placement::Category(subgroup_id)) => shell
             .application
             .add_launcher(subgroup_id, launcher)
             .map(|_| ()),
-        Target::Existing(existing) => {
+        (Target::New, Placement::Uncategorized(group_id)) => shell
+            .application
+            .add_uncategorized_launcher(group_id, launcher)
+            .map(|_| ()),
+        (Target::Existing(existing), _) => {
             shell
                 .application
                 .edit_launcher(existing, launcher)
                 .and_then(|()| {
-                    if origin == subgroup_id {
+                    if origin == placement {
                         return Ok(());
                     }
-                    // A launcher moved to another category lands at its end, as a drop does.
-                    let index = shell
-                        .subgroup(subgroup_id)
-                        .map_or(0, |(_, subgroup)| subgroup.items.len());
-                    shell
+                    let Some(source) = shell
                         .application
-                        .move_launcher(existing, origin, subgroup_id, index)
+                        .state
+                        .config
+                        .locate_launcher(existing)
+                        .map(|(_, subgroup)| subgroup.id)
+                    else {
+                        return Ok(());
+                    };
+                    match placement {
+                        // A launcher moved to another category lands at its end, as a drop does.
+                        Placement::Category(target) => {
+                            let index = shell
+                                .subgroup(target)
+                                .map_or(0, |(_, subgroup)| subgroup.items.len());
+                            shell
+                                .application
+                                .move_launcher(existing, source, target, index)
+                        }
+                        Placement::Uncategorized(group_id) => shell
+                            .application
+                            .uncategorize_launcher(existing, source, group_id),
+                    }
                 })
         }
     };
     match outcome {
         Ok(()) => {
-            // A launcher saved into a category the list is not showing is followed there, so it
-            // never seems to vanish on save.
-            if shell.segment.is_some_and(|segment| segment != subgroup_id) {
-                select_segment(shell, Some(subgroup_id));
+            // A launcher saved where the list is not showing is followed there, so it never seems
+            // to vanish on save: into its category, or to "All" when it has none.
+            let shown = match placement {
+                Placement::Category(subgroup_id) => Some(subgroup_id),
+                Placement::Uncategorized(_) => None,
+            };
+            if shell.segment.is_some() && shell.segment != shown {
+                select_segment(shell, shown);
             }
             let _ = shell.application.state.select_launcher(launcher_id);
             dismiss_dialog(shell);
@@ -1751,6 +1893,30 @@ pub fn context_entries(target: ContextTarget) -> Vec<ContextEntry> {
     }
 }
 
+/// The menu for `target` as it applies right now: a launcher in a category can also be taken out
+/// of it.
+fn menu_for(shell: &AppShell, target: ContextTarget) -> Vec<ContextEntry> {
+    let mut entries = context_entries(target);
+    if let ContextTarget::Launcher(launcher_id) = target
+        && shell
+            .application
+            .state
+            .config
+            .locate_launcher(launcher_id)
+            .is_some_and(|(_, subgroup)| !subgroup.is_uncategorized())
+    {
+        // After "Duplicate", with the other actions that keep the launcher.
+        entries.insert(
+            4,
+            ContextEntry::Action(
+                "Remove from Category",
+                Message::UncategorizeLauncher(launcher_id),
+            ),
+        );
+    }
+    entries
+}
+
 /// Shows the native menu for `target` at the pointer and carries out the line chosen.
 fn show_context_menu(shell: &mut AppShell, target: ContextTarget) -> Task<Message> {
     if shell.application.state.dialog.is_some() {
@@ -1759,7 +1925,7 @@ fn show_context_menu(shell: &mut AppShell, target: ContextTarget) -> Task<Messag
     if let ContextTarget::Launcher(launcher_id) = target {
         let _ = shell.application.state.select_launcher(launcher_id);
     }
-    let entries = context_entries(target);
+    let entries = menu_for(shell, target);
     let actions: Vec<Message> = entries
         .iter()
         .filter_map(|entry| match entry {
@@ -1847,7 +2013,8 @@ fn begin_drag(shell: &mut AppShell, launcher_id: LauncherId) {
     shell.drag = Some(Drag::new(launcher_id, subgroup.id));
 }
 
-/// Drops the dragged launcher into the category segment under the pointer, if there is one.
+/// Drops the dragged launcher into the category segment under the pointer, if there is one, or
+/// out of its category when that segment is "All".
 ///
 /// A release that lands anywhere else ends the drag and changes nothing, which is what makes the
 /// gesture abortable: drag away from every segment and let go.
@@ -1857,6 +2024,10 @@ fn finish_drag(shell: &mut AppShell) -> Task<Message> {
     };
     // A press that never travelled is a click.
     if !drag.lifted {
+        return Task::none();
+    }
+    if shell.hovered_all {
+        uncategorize(shell, drag.launcher_id);
         return Task::none();
     }
     let Some(target) = shell.hovered_subgroup else {
@@ -1887,6 +2058,41 @@ fn finish_drag(shell: &mut AppShell) -> Task<Message> {
         let _ = shell.application.state.select_launcher(drag.launcher_id);
     }
     Task::none()
+}
+
+/// Whether the launcher held by `drag` lives in a category, which is what "All" can take it out of.
+#[must_use]
+pub fn drag_leaves_category(shell: &AppShell, drag: Option<Drag>) -> bool {
+    drag.and_then(|drag| shell.subgroup(drag.source))
+        .is_some_and(|(_, subgroup)| !subgroup.is_uncategorized())
+}
+
+/// Takes `launcher_id` out of its category so it is listed under "All" alone, and follows it there.
+/// A launcher with no category already is left where it is.
+fn uncategorize(shell: &mut AppShell, launcher_id: LauncherId) {
+    let Some((group_id, source)) = shell
+        .application
+        .state
+        .config
+        .locate_launcher(launcher_id)
+        .filter(|(_, subgroup)| !subgroup.is_uncategorized())
+        .map(|(group, subgroup)| (group.id, subgroup.id))
+    else {
+        return;
+    };
+    let outcome = shell
+        .application
+        .uncategorize_launcher(launcher_id, source, group_id);
+    let moved = outcome.is_ok();
+    report(shell, outcome);
+    if moved {
+        shell.hovered_tile = None;
+        // The category it left no longer lists it, so the list opens "All", where it now is.
+        if shell.segment.is_some() {
+            select_segment(shell, None);
+        }
+        let _ = shell.application.state.select_launcher(launcher_id);
+    }
 }
 
 /// Drops the dragged group onto the place of the group row under the pointer.
@@ -1930,8 +2136,21 @@ fn finish_group_drag(shell: &mut AppShell) {
 fn confirm_delete(shell: &mut AppShell) {
     let outcome = match shell.application.state.dialog {
         Some(Dialog::DeleteGroup { group_id }) => Some(shell.application.delete_group(group_id)),
-        Some(Dialog::DeleteSubgroup { subgroup_id }) => {
-            Some(shell.application.delete_subgroup(subgroup_id))
+        Some(Dialog::DeleteSubgroup {
+            subgroup_id,
+            keep_launchers,
+        }) => {
+            // A category with nothing in it has nothing to keep.
+            let has_launchers = shell
+                .subgroup(subgroup_id)
+                .is_some_and(|(_, subgroup)| !subgroup.items.is_empty());
+            Some(if keep_launchers && has_launchers {
+                shell
+                    .application
+                    .delete_subgroup_keeping_launchers(subgroup_id)
+            } else {
+                shell.application.delete_subgroup(subgroup_id)
+            })
         }
         Some(Dialog::DeleteLauncher { launcher_id }) => shell
             .launcher(launcher_id)
@@ -2118,7 +2337,7 @@ fn navigate_segments(shell: &mut AppShell, direction: isize) {
         return;
     };
     let options: Vec<Option<SubgroupId>> = std::iter::once(None)
-        .chain(group.subgroups.iter().map(|subgroup| Some(subgroup.id)))
+        .chain(group.categories().map(|subgroup| Some(subgroup.id)))
         .collect();
     let current = options
         .iter()
@@ -2728,8 +2947,8 @@ fn capture_scene(shell: &AppShell) -> Vec<Message> {
         .iter()
         .find(|group| group.section == Section::Servers);
     let group_id = group.map(|group| group.id);
-    let first = group.and_then(|group| group.subgroups.first());
-    let second = group.and_then(|group| group.subgroups.get(1));
+    let first = group.and_then(|group| group.categories().next());
+    let second = group.and_then(|group| group.categories().nth(1));
     let first_launcher = first.and_then(|subgroup| subgroup.items.first().map(Launcher::id));
     let open_first = || {
         group_id
@@ -2787,6 +3006,14 @@ fn capture_scene(shell: &AppShell) -> Vec<Message> {
         "recent" => vec![Message::SelectDestination(Destination::Recent)],
         "settings" => vec![Message::SelectDestination(Destination::Settings)],
         "search" => vec![Message::SearchChanged("a".to_owned())],
+        "delete-category" => first
+            .map(|subgroup| {
+                with(
+                    open_first(),
+                    vec![Message::DeleteSubgroupRequested(subgroup.id)],
+                )
+            })
+            .unwrap_or_default(),
         "delete" => first_launcher
             .map(|launcher| {
                 with(
@@ -2822,8 +3049,44 @@ fn capture_scene(shell: &AppShell) -> Vec<Message> {
             })
             .unwrap_or_default(),
         "pinned" => vec![Message::TogglePin],
+        "health" => with(
+            group_id
+                .map(|group_id| vec![Message::SelectDestination(Destination::Group(group_id))])
+                .unwrap_or_default(),
+            health_scene(group),
+        ),
         _ => Vec::new(),
     }
+}
+
+/// Opens the panel, which starts a check of every server in `group` that asks for one, then
+/// answers those checks in turn: the first server healthy, the second unhealthy after every
+/// attempt, and the rest left checking. The real checks are sent too, but their replies arrive
+/// after the frame is captured.
+#[cfg(feature = "capture")]
+fn health_scene(group: Option<&Group>) -> Vec<Message> {
+    let servers =
+        group
+            .into_iter()
+            .flat_map(Group::launchers)
+            .filter_map(|launcher| match launcher {
+                Launcher::Ssh(ssh) => health::Target::of(ssh).map(|target| (ssh.id, target)),
+                _ => None,
+            });
+    let mut messages = vec![Message::Panel(PanelEvent::Open)];
+    for (index, (launcher_id, target)) in servers.enumerate().take(2) {
+        let healthy = index == 0;
+        let attempts = if healthy { 1 } else { health::ATTEMPTS };
+        messages.extend((1..=attempts).map(|number| Message::HealthChecked {
+            attempt: health::Attempt {
+                launcher_id,
+                target: target.clone(),
+                number,
+            },
+            healthy,
+        }));
+    }
+    messages
 }
 
 #[cfg(test)]
@@ -2838,13 +3101,14 @@ mod tests {
     };
     use despatch_domain::{AppConfig, Group, GroupId, Launcher, LauncherId, Section, SubgroupId};
 
-    use crate::editor::Field;
-    use crate::presenters::{Destination, ListRow};
+    use crate::editor::{Field, Placement};
+    use crate::presenters::{self, Destination, ListRow};
     use crate::shortcuts::Shortcut;
     use crate::status_item::PanelEvent;
 
     use super::{
-        AppShell, ContextEntry, ContextTarget, Message, context_entries, duplicate_name, update,
+        AppShell, ContextEntry, ContextTarget, Message, context_entries, duplicate_name, menu_for,
+        update,
     };
 
     struct MemoryRepository;
@@ -2936,6 +3200,13 @@ mod tests {
         fn probe(
             &self,
             _: &despatch_application::ReachabilityRequest,
+        ) -> Result<despatch_application::Reachability, PortError> {
+            Ok(despatch_application::Reachability::TimedOut)
+        }
+
+        fn ping(
+            &self,
+            _: &despatch_application::PingRequest,
         ) -> Result<despatch_application::Reachability, PortError> {
             Ok(despatch_application::Reachability::TimedOut)
         }
@@ -3400,18 +3671,23 @@ mod tests {
 
     #[test]
     fn adding_from_all_offers_the_categories_and_saves_into_the_chosen_one() {
-        let (mut shell, _, source, target) = shell_with_two_categories();
+        let (mut shell, _, _, target) = shell_with_two_categories();
         send(&mut shell, Message::SelectSegment(None));
+        let group_id = shell.open_group().expect("a group").id;
 
         send(&mut shell, Message::AddLauncher);
         let draft = shell.launcher_draft.as_ref().expect("an editor");
-        assert_eq!(draft.categories.len(), 2);
+        assert_eq!(draft.categories.len(), 3, "no category, and each category");
         assert_eq!(
-            draft.subgroup_id, source,
-            "the first category is the default"
+            draft.placement,
+            Placement::Uncategorized(group_id),
+            "from All, a server belongs to no category unless one is chosen"
         );
 
-        send(&mut shell, Message::DraftCategorySelected(target));
+        send(
+            &mut shell,
+            Message::DraftCategorySelected(Placement::Category(target)),
+        );
         send(
             &mut shell,
             Message::DraftFieldChanged(Field::Name, "Primary".to_owned()),
@@ -3432,16 +3708,66 @@ mod tests {
     }
 
     #[test]
-    fn a_group_without_categories_asks_for_one_before_a_server() {
+    fn a_group_without_categories_takes_a_server_straight_into_all() {
         let mut shell = AppShell::new(application(), None);
         add_group(&mut shell, "Production");
 
         send(&mut shell, Message::AddLauncher);
-
         assert!(matches!(
             shell.application.state.dialog,
-            Some(Dialog::AddSubgroup { .. })
+            Some(Dialog::AddLauncher { .. })
         ));
+        assert!(
+            shell
+                .launcher_draft
+                .as_ref()
+                .expect("an editor")
+                .categories
+                .is_empty(),
+            "with no category there is nothing to choose"
+        );
+        for (field, value) in [
+            (Field::Name, "Bastion"),
+            (Field::Host, "bastion.example.com"),
+            (Field::User, "ops"),
+        ] {
+            send(
+                &mut shell,
+                Message::DraftFieldChanged(field, value.to_owned()),
+            );
+        }
+        send(&mut shell, Message::SaveLauncher);
+
+        assert!(shell.application.state.dialog.is_none());
+        assert_eq!(shell.segment, None);
+        assert_eq!(shown(&shell), ["Bastion"]);
+        assert_eq!(shell.rows()[0].trailing, None, "no category to name");
+        let group = shell.open_group().expect("a group");
+        assert_eq!(group.categories().count(), 0);
+        assert!(presenters::segments(&shell.application.state, group.id).is_empty());
+    }
+
+    #[test]
+    fn choosing_no_category_in_the_editor_moves_the_launcher_under_all() {
+        let (mut shell, launcher_id, source, _) = shell_with_two_categories();
+        let group_id = shell.open_group().expect("a group").id;
+
+        send(&mut shell, Message::EditLauncher(launcher_id));
+        send(
+            &mut shell,
+            Message::DraftCategorySelected(Placement::Uncategorized(group_id)),
+        );
+        send(&mut shell, Message::SaveLauncher);
+
+        assert_eq!(category_names(&shell, source), [] as [String; 0]);
+        assert_eq!(shell.segment, None, "followed to All");
+        assert!(shown(&shell).contains(&"API server".to_owned()));
+        send(&mut shell, Message::EditLauncher(launcher_id));
+        assert_eq!(
+            shell.launcher_draft.as_ref().expect("an editor").placement,
+            Placement::Uncategorized(group_id),
+            "reopened, it still has no category"
+        );
     }
 
     #[test]
@@ -3449,7 +3775,10 @@ mod tests {
         let (mut shell, launcher_id, source, target) = shell_with_two_categories();
 
         send(&mut shell, Message::EditLauncher(launcher_id));
-        send(&mut shell, Message::DraftCategorySelected(target));
+        send(
+            &mut shell,
+            Message::DraftCategorySelected(Placement::Category(target)),
+        );
         send(&mut shell, Message::SaveLauncher);
 
         assert_eq!(category_names(&shell, source), [] as [String; 0]);
@@ -3819,6 +4148,119 @@ mod tests {
             .iter()
             .map(|launcher| launcher.name().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn deleting_a_category_takes_its_servers_unless_told_to_keep_them() {
+        let (mut shell, launcher_id, source, target) = shell_with_two_categories();
+
+        send(&mut shell, Message::DeleteSubgroupRequested(source));
+        assert!(
+            matches!(
+                shell.application.state.dialog,
+                Some(Dialog::DeleteSubgroup {
+                    keep_launchers: false,
+                    ..
+                })
+            ),
+            "the box starts unticked"
+        );
+        send(&mut shell, Message::KeepCategoryServers(true));
+        send(&mut shell, Message::ConfirmDelete);
+        assert!(shell.subgroup(source).is_none(), "the category is gone");
+        assert!(
+            shell.launcher(launcher_id).is_some(),
+            "its server stayed, under All"
+        );
+        let group = shell.open_group().expect("a group");
+        assert_eq!(group.categories().count(), 1);
+
+        let moved = shell.application.move_launcher(
+            launcher_id,
+            shell
+                .application
+                .state
+                .config
+                .locate_launcher(launcher_id)
+                .expect("located")
+                .1
+                .id,
+            target,
+            0,
+        );
+        assert!(moved.is_ok());
+        send(&mut shell, Message::DeleteSubgroupRequested(target));
+        send(&mut shell, Message::ConfirmDelete);
+        assert!(shell.subgroup(target).is_none());
+        assert!(
+            shell.launcher(launcher_id).is_none(),
+            "unticked, the server went with its category"
+        );
+    }
+
+    #[test]
+    fn dragging_a_row_onto_all_takes_it_out_of_its_category() {
+        let (mut shell, launcher_id, source, _) = shell_with_two_categories();
+
+        send(&mut shell, Message::HoverTile(Some(launcher_id)));
+        send(&mut shell, Message::PressTile(launcher_id));
+        send(&mut shell, Message::DragLifted);
+        send(&mut shell, Message::HoverAll);
+        send(&mut shell, Message::PointerReleased);
+
+        assert_eq!(category_names(&shell, source), [] as [String; 0]);
+        assert_eq!(shell.segment, None, "followed to All");
+        assert_eq!(shown(&shell), ["API server"]);
+        assert_eq!(shell.rows()[0].trailing, None, "it has no category to name");
+        assert_eq!(shell.application.state.selected_launcher, Some(launcher_id));
+
+        // Dropped on All again, a launcher with no category stays put and nothing is saved.
+        let before = shell.application.state.config.clone();
+        send(&mut shell, Message::LeaveAll);
+        send(&mut shell, Message::PressTile(launcher_id));
+        send(&mut shell, Message::DragLifted);
+        send(&mut shell, Message::HoverAll);
+        send(&mut shell, Message::PointerReleased);
+        assert_eq!(shell.application.state.config, before);
+    }
+
+    #[test]
+    fn a_launcher_in_a_category_can_be_removed_from_it_by_its_menu() {
+        let (mut shell, launcher_id, source, _) = shell_with_two_categories();
+        let titles = |shell: &AppShell| -> Vec<&'static str> {
+            menu_for(shell, ContextTarget::Launcher(launcher_id))
+                .into_iter()
+                .map(|entry| match entry {
+                    ContextEntry::Action(title, _) => title,
+                    ContextEntry::Separator => "—",
+                })
+                .collect()
+        };
+        assert_eq!(
+            titles(&shell),
+            [
+                "Open",
+                "—",
+                "Edit…",
+                "Duplicate",
+                "Remove from Category",
+                "—",
+                "Delete…"
+            ]
+        );
+        let ContextEntry::Action(_, message) =
+            menu_for(&shell, ContextTarget::Launcher(launcher_id)).remove(4)
+        else {
+            panic!("the removal line is an action");
+        };
+        send(&mut shell, message);
+
+        assert_eq!(category_names(&shell, source), [] as [String; 0]);
+        assert_eq!(shell.segment, None);
+        assert!(
+            !titles(&shell).contains(&"Remove from Category"),
+            "a launcher with no category has nothing to leave"
+        );
     }
 
     #[test]
@@ -4287,6 +4729,7 @@ mod tests {
         send(&mut shell, Message::SelectSegment(Some(subgroup_id)));
         send(&mut shell, Message::DeleteSubgroupRequested(subgroup_id));
         assert_eq!(subgroups(&shell).len(), 2, "nothing goes before confirming");
+        send(&mut shell, Message::KeepCategoryServers(false));
         send(&mut shell, Message::ConfirmDelete);
         assert_eq!(subgroups(&shell).len(), 1);
         assert_eq!(subgroups(&shell)[0].name, "Databases");

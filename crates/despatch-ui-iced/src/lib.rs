@@ -9,6 +9,7 @@ mod app_shell;
 mod capture;
 mod drag_layer;
 mod editor;
+mod health;
 mod icons;
 mod presenters;
 mod shortcuts;

@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::{
-    AgentLauncher, AgentProvider, AppConfig, ExpansionContext, Group, LabelColor, Launcher,
-    PathExpansionError, PathTemplate, Section, SshLauncher, SshPort, Subgroup, TextViolation,
-    ValidationError,
+    AgentLauncher, AgentProvider, AppConfig, ExpansionContext, Group, HealthCheck, LabelColor,
+    Launcher, PathExpansionError, PathTemplate, Section, SshLauncher, SshPort, Subgroup,
+    TextViolation, ValidationError,
 };
 
 fn ssh(name: &str) -> Launcher {
@@ -426,4 +426,79 @@ fn a_launcher_color_survives_a_round_trip_and_is_absent_from_the_file_when_unset
         serde_json::from_str::<SshLauncher>(&colored).expect("deserialize"),
         ssh
     );
+}
+
+#[test]
+fn every_server_is_pinged_unless_it_says_otherwise_and_the_default_is_not_written() {
+    let mut ssh = SshLauncher::new("API", "api.example.com", "deploy").expect("valid SSH");
+    assert_eq!(
+        ssh.health_check,
+        HealthCheck::Icmp,
+        "a new server is pinged"
+    );
+    let pinged = serde_json::to_string(&ssh).expect("serialize");
+    assert!(
+        !pinged.contains("health_check"),
+        "the default keeps the config unchanged: {pinged}"
+    );
+    let older = pinged.replace(",\"extra_args\":[]", "");
+    assert_eq!(
+        serde_json::from_str::<SshLauncher>(&older)
+            .expect("deserialize")
+            .health_check,
+        HealthCheck::Icmp,
+        "a server from an older config is pinged too"
+    );
+
+    ssh.health_check = HealthCheck::Off;
+    let off = serde_json::to_string(&ssh).expect("serialize");
+    assert!(off.contains("\"health_check\":{\"type\":\"off\"}"), "{off}");
+
+    ssh.health_check = HealthCheck::Tcp {
+        port: SshPort::new(8080).expect("valid port"),
+    };
+    let dialled = serde_json::to_string(&ssh).expect("serialize");
+    assert!(
+        dialled.contains("\"health_check\":{\"type\":\"tcp\",\"port\":8080}"),
+        "{dialled}"
+    );
+    assert_eq!(
+        serde_json::from_str::<SshLauncher>(&dialled).expect("deserialize"),
+        ssh
+    );
+}
+
+#[test]
+fn a_group_keeps_its_uncategorized_servers_in_one_unnamed_subgroup_that_is_no_category() {
+    let mut group = group_with("Production", Section::Servers, vec![ssh("API")]);
+    assert!(group.uncategorized().is_none());
+
+    let id = group.uncategorized_id_or_insert();
+    assert_eq!(
+        group.uncategorized_id_or_insert(),
+        id,
+        "only one is ever made"
+    );
+    assert_eq!(group.subgroups[0].id, id, "it leads the group");
+    group
+        .subgroup_mut(id)
+        .expect("the uncategorized subgroup")
+        .add_launcher(Section::Servers, ssh("Bastion"))
+        .expect("a server without a category");
+    group.validate().expect("an unnamed subgroup is valid");
+
+    let categories: Vec<_> = group
+        .categories()
+        .map(|subgroup| subgroup.name.as_str())
+        .collect();
+    assert_eq!(categories, ["General"]);
+    assert_eq!(group.launcher_count(), 2);
+
+    let mut twice = group.clone();
+    twice.subgroups.push(Subgroup::uncategorized());
+    assert!(
+        twice.validate().is_err(),
+        "a group has at most one uncategorized subgroup"
+    );
+    assert!(Subgroup::new("").is_err(), "a category still needs a name");
 }

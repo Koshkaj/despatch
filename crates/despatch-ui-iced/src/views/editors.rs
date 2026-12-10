@@ -4,7 +4,8 @@
 use despatch_application::{Dialog, Reachability};
 use despatch_domain::LabelColor;
 use iced::widget::{
-    Column, Space, button, column, container, opaque, pick_list, row, text, text_editor, text_input,
+    Column, Space, button, checkbox, column, container, opaque, pick_list, row, text, text_editor,
+    text_input, toggler,
 };
 use iced::{Center, Element, Fill, Left, Padding, Theme};
 
@@ -44,25 +45,18 @@ pub(super) fn sheet_overlay<'a>(shell: &'a AppShell, dialog: &'a Dialog) -> Elem
                 format!(
                     "“{}”, its {}, and their {} will be removed from the config file.",
                     group.name,
-                    presenters::subgroup_count(group.subgroups.len()),
+                    presenters::subgroup_count(group.categories().count()),
                     presenters::launcher_count(group.launcher_count())
                 ),
                 "Delete group",
             )
         }),
-        Dialog::DeleteSubgroup { subgroup_id } => {
-            shell.subgroup(*subgroup_id).map(|(_, subgroup)| {
-                confirm_sheet(
-                    "Delete category?",
-                    format!(
-                        "“{}” and its {} will be removed from the config file.",
-                        subgroup.name,
-                        presenters::launcher_count(subgroup.items.len())
-                    ),
-                    "Delete category",
-                )
-            })
-        }
+        Dialog::DeleteSubgroup {
+            subgroup_id,
+            keep_launchers,
+        } => shell
+            .subgroup(*subgroup_id)
+            .map(|(_, subgroup)| delete_category_sheet(subgroup, *keep_launchers)),
         Dialog::DeleteLauncher { launcher_id } => shell.launcher(*launcher_id).map(|(_, item)| {
             confirm_sheet(
                 "Delete launcher?",
@@ -335,9 +329,39 @@ fn ssh_fields<'a>(
                 draft,
                 "Extra arguments",
                 "Each non-empty line is passed to ssh as one literal argument.",
-            ));
+            ))
+            .push(health_fields(draft));
     }
     form
+}
+
+/// Whether the server's health is checked when the panel opens, and on which port.
+///
+/// A blank port pings the host. A port dials it over TCP and hangs up as soon as it answers.
+fn health_fields(draft: &LauncherDraft) -> Element<'_, Message> {
+    let switch = toggler(draft.health_enabled)
+        .label("Check when the panel opens")
+        .on_toggle(Message::DraftHealthToggled)
+        .text_size(FIELD_TEXT_SIZE)
+        .size(18);
+    let mut block = column![switch].spacing(8);
+    if draft.health_enabled {
+        block = block.push(
+            row![
+                container(draft_field(draft, "Port", Field::HealthPort, "ICMP", None)).width(120),
+                text(
+                    "Blank sends a ping. A port is checked by opening a connection and closing \
+                     it, without sending anything."
+                )
+                .size(11)
+                .line_height(1.3)
+                .style(style::tertiary_text),
+            ]
+            .spacing(12)
+            .align_y(iced::Bottom),
+        );
+    }
+    labelled("Health", block.into(), None)
 }
 
 /// The reachability check: a button that opens a socket to the host, and the verdict it came back
@@ -624,6 +648,49 @@ fn confirm_sheet(
         ]
         .spacing(18),
     )
+    .width(420)
+    .padding(22)
+    .style(style::sheet)
+    .into()
+}
+
+/// Confirms deleting a category, asking whether its servers stay in the group or go with it.
+///
+/// An empty category has nothing to keep, so it is asked nothing.
+fn delete_category_sheet(
+    subgroup: &despatch_domain::Subgroup,
+    keep_launchers: bool,
+) -> Element<'static, Message> {
+    let count = subgroup.items.len();
+    let servers = presenters::launcher_count(count);
+    let detail = if count == 0 {
+        format!("“{}” will be removed from the config file.", subgroup.name)
+    } else if keep_launchers {
+        format!(
+            "“{}” will be removed from the config file. Its {servers} stay in the group, under All.",
+            subgroup.name
+        )
+    } else {
+        format!(
+            "“{}” and its {servers} will be removed from the config file.",
+            subgroup.name
+        )
+    };
+    let mut body = column![sheet_header("Delete category?", detail)].spacing(18);
+    if count > 0 {
+        body = body.push(
+            checkbox(keep_launchers)
+                .label(format!("Keep its {servers}"))
+                .on_toggle(Message::KeepCategoryServers)
+                .text_size(FIELD_TEXT_SIZE)
+                .size(16),
+        );
+    }
+    container(body.push(sheet_actions(
+        "Delete category",
+        Message::ConfirmDelete,
+        true,
+    )))
     .width(420)
     .padding(22)
     .style(style::sheet)
