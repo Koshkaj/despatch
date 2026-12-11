@@ -164,7 +164,7 @@ mod tests {
 
     use despatch_domain::{HealthCheck, SshLauncher, SshPort};
 
-    use super::{ATTEMPTS, Badge, FRESH_FOR, HealthBook};
+    use super::{ATTEMPTS, Attempt, Badge, FRESH_FOR, HealthBook};
 
     fn server(check: HealthCheck) -> SshLauncher {
         let mut server = SshLauncher::new("API", "api.example.com", "deploy").expect("valid");
@@ -176,7 +176,7 @@ mod tests {
     fn a_server_without_a_check_is_never_checked_and_shows_nothing() {
         let mut book = HealthBook::default();
         let quiet = server(HealthCheck::Off);
-        assert!(book.due([&quiet], Instant::now()).is_empty());
+        assert_eq!(book.due([&quiet], Instant::now()), [] as [Attempt; 0]);
         assert_eq!(book.badge(&quiet), None);
     }
 

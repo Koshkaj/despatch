@@ -1062,7 +1062,7 @@ fn a_server_without_a_category_is_saved_once_and_can_be_taken_out_of_one() {
     assert_eq!(names, ["Bastion", "API"]);
     assert_eq!(uncategorized.items[0].id(), bastion);
     assert_eq!(group.categories().count(), 1, "still one category");
-    assert!(group.subgroup(web).expect("web").items.is_empty());
+    assert_eq!(group.subgroup(web).expect("web").items, [] as [Launcher; 0]);
 }
 
 #[test]

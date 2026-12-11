@@ -3744,7 +3744,10 @@ mod tests {
         assert_eq!(shell.rows()[0].trailing, None, "no category to name");
         let group = shell.open_group().expect("a group");
         assert_eq!(group.categories().count(), 0);
-        assert!(presenters::segments(&shell.application.state, group.id).is_empty());
+        assert_eq!(
+            presenters::segments(&shell.application.state, group.id),
+            [] as [presenters::Segment; 0]
+        );
     }
 
     #[test]
